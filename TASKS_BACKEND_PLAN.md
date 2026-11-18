@@ -30,6 +30,20 @@ Baseline: repository survey of version 0.6.0, commit `bc24ad6`.
 This document replaces the earlier backend expansion plan, which predates much
 of the current implementation.
 
+## Cleanup and maintenance
+
+The 18 November 2026 survey of `05caeb3` (source version 0.6.1) reported
+100 passing tests and 32 skips in an environment without PyVista. The
+[maintenance sweep](reports/VERIFICATION.md#maintenance-sweep-2026-11-18)
+records the refactor and the results from the base, offscreen and GLFW runs.
+
+- [x] **Account for backend coverage.** The clean wheel passed 75 tests with 58 optional-dependency skips. The offscreen suite passed 131 tests with two display skips. Both skipped GLFW tests passed on a virtual display. Matplotlib, Vispy and PyVista rendered and exported images.
+- [x] **Replay representative frontend recordings.** Sod and Marrone retained their cameras, and the displayed grid values and colors agreed with the reference across all three renderers. The physical-sizing check passed over all 51 Marrone frames. The 24 viewport PNGs matched the baseline pixel for pixel.
+- [x] **Check the install and evidence instructions.** Wheel metadata and the installed import report 0.6.1. The fresh base environment exported PNGs with Agg, and the optional environments ran the PyVista and Vispy examples. The [regeneration instructions](reports/README.md) use fresh external output directories, and the retained notebooks have clear outputs.
+- [x] **Vispy colorbar label width.** Refresh the layout when the endpoint labels change width. The 864 × 480 Sod replay now fits both labels, and the resize regression verifies the allocated width.
+- [x] **Grid updates and export reliability.** Prepare all affected grids before applying an update. Preserve export queue limits during a drain, and report background write failures from `waitForExports()`. See the [follow-up verification](reports/VERIFICATION.md#follow-up-hardening-2026-11-18).
+- [x] **Recovery from renderer failures during updates.** Rebuild from the last successful data and camera state, then re-raise the original error. If rebuilding also fails, release the failed figure and report that a new plot is needed. See the [recovery verification](reports/VERIFICATION.md#renderer-update-recovery-2026-11-18).
+
 ## Outcomes
 
 1. Plot colors and colorbar labels faithfully represent the selected quantity.

@@ -13,7 +13,7 @@ jobs:
           python-version: '${{ matrix.python }}'
       - run: pip install torch --index-url https://download.pytorch.org/whl/cpu
       - run: pip install -e '.[dev]'
-      - run: MPLBACKEND=Agg pytest -q tests/test_correctness.py tests/test_3d_scaling.py
+      - run: MPLBACKEND=Agg python -m pytest -q -rs tests
   rendering:
     runs-on: ubuntu-latest
     env:
@@ -30,4 +30,4 @@ jobs:
       - run: pip install torch --index-url https://download.pytorch.org/whl/cpu
       - run: pip install -e '.[dev,plot-all]'
       - run: python -c "import pyvista, vispy; from trame_pyvista.jupyter import show_trame"
-      - run: pytest -q tests
+      - run: python -m pytest -q -rs tests

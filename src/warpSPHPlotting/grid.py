@@ -1,7 +1,21 @@
-from warpSPHCore import *
 import torch
+from warpSPHCore import (
+    DomainDescription,
+    KernelFunctions,
+    OperationDirection,
+    OperationProperties,
+    ParticleState,
+    ParticleType,
+    SupportScheme,
+    WarpOperation,
+    buildCompactHashMap,
+    volumeToSupport,
+    warpOperation,
+)
+
 from .math import getBounds
 from .enumTypes import VisualizeOptions
+from .colorMaps import _cmap_name
 
 
 def generateGrid(
@@ -230,13 +244,26 @@ def gridVisualize(
 
 
 def updateGridVisualize(
-    priorResult, fig, axis, gridState, gridQuantity, gridResolution, gridExtent, options
+    priorResult,
+    fig,
+    axis,
+    gridState,
+    gridQuantity,
+    gridResolution,
+    gridExtent,
+    options,
+    *,
+    _bounds=None,
 ):
     import numpy as np
 
     if len(gridResolution) != 2:
         raise ValueError("Matplotlib grid rendering requires a 2D domain.")
-    qs, norm = gridDisplayBounds(gridQuantity, gridExtent, options)
+    qs, norm = (
+        _bounds
+        if _bounds is not None
+        else gridDisplayBounds(gridQuantity, gridExtent, options)
+    )
     # Explicit cell edges also support thin domains with only a few cells.
     nx, ny = gridResolution
     mn = gridExtent["min"].detach().cpu().numpy()
@@ -255,13 +282,13 @@ def updateGridVisualize(
             np.linspace(mn[1], mx[1], ny + 1),
             qs.reshape(nx, ny).T,
             shading="flat",
-            cmap=options.colorMap.value + ("_r" if options.flipColorMap else ""),
+            cmap=_cmap_name(options),
             norm=norm,
         )
         sc._warpsph_geometry = geometry
     else:
         sc.set_array(qs.reshape(nx, ny).T)
-        sc.set_cmap(options.colorMap.value + ("_r" if options.flipColorMap else ""))
+        sc.set_cmap(_cmap_name(options))
         sc.set_norm(norm)
     if cb is not None and (not options.showColorBar or norm is None):
         cb.remove()

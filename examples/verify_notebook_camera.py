@@ -15,41 +15,15 @@ import faulthandler
 import io
 import json
 from pathlib import Path
-from _artifacts import evidence_dir, recording_paths
+from _artifacts import evidence_dir
+from _recordings import load_frame
 import time
 import uuid
 
 import numpy as np
 from PIL import Image
 import torch
-from warpSPHCore import DomainDescription, ParticleState
 from warpSPHPlotting import Mapping, PlottingOptions, visualize
-
-
-def load_frame(root, case, frame):
-    paths = recording_paths(case, root=root)
-    if not paths:
-        raise FileNotFoundError(
-            f"Missing {case} frontend recording; run examples/regenerate_frontends.py --cases {case}"
-        )
-    with np.load(paths[frame]) as data:
-        particles = ParticleState(
-            **{
-                name: torch.from_numpy(data[name].copy())
-                for name in ("positions", "supports", "masses", "densities", "kinds")
-            }
-        )
-        domain = DomainDescription(
-            torch.from_numpy(data["domain_min"].copy()),
-            torch.from_numpy(data["domain_max"].copy()),
-            torch.from_numpy(data["periodic"].copy()),
-            2,
-        )
-        velocity = torch.from_numpy(data["velocities"].copy())
-    if case == "sod":
-        center, half = (domain.min + domain.max) / 2, (domain.max - domain.min) * 3.75
-        domain = DomainDescription(center - half, center + half, domain.periodic, 2)
-    return particles, domain, velocity
 
 
 def camera(plot):

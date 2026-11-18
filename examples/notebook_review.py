@@ -6,17 +6,15 @@ this UI; changing a control updates the same PlotState.
 """
 
 from collections import deque
-import copy
 import json
 from pathlib import Path
 from _artifacts import development_dir, recording_paths
 import re
 import time
 import numpy as np
-import torch
 import ipywidgets as widgets
 from IPython.display import display
-from warpSPHCore import DomainDescription, ParticleState
+from _recordings import load_snapshot, snapshot_domain, sod_viewport
 from warpSPHPlotting import (
     ColorMap,
     GridVisualization,
@@ -157,26 +155,7 @@ class NotebookReview:
 
             p, d, v = field(nx=48, dim=2)
         else:
-            with np.load(path) as data:
-                p = ParticleState(
-                    **{
-                        name: torch.from_numpy(data[name].copy())
-                        for name in (
-                            "positions",
-                            "supports",
-                            "masses",
-                            "densities",
-                            "kinds",
-                        )
-                    }
-                )
-                v = torch.from_numpy(data["velocities"].copy())
-                d = DomainDescription(
-                    torch.from_numpy(data["domain_min"].copy()),
-                    torch.from_numpy(data["domain_max"].copy()),
-                    torch.from_numpy(data["periodic"].copy()),
-                    2,
-                )
+            p, d, v = load_snapshot(path)
             if "Sod" in self.case.value:
                 # These stress-test recordings store an intentionally animated
                 # display viewport, not a changing physical simulation domain.
@@ -185,16 +164,9 @@ class NotebookReview:
                     if self.case.value not in self._case_viewports:
                         first = self.sources[self.case.value][0]
                         with np.load(first) as data:
-                            self._case_viewports[self.case.value] = DomainDescription(
-                                torch.from_numpy(data["domain_min"].copy()),
-                                torch.from_numpy(data["domain_max"].copy()),
-                                torch.from_numpy(data["periodic"].copy()),
-                                2,
-                            )
+                            self._case_viewports[self.case.value] = snapshot_domain(data)
                     d = self._case_viewports[self.case.value]
-                center = (d.min + d.max) / 2
-                half = (d.max - d.min) * 3.75
-                d = DomainDescription(center - half, center + half, d.periodic, 2)
+                d = sod_viewport(d)
         self._loaded = (key, (p, d, v))
         return p, d, v
 

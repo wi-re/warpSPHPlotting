@@ -1,6 +1,7 @@
-from typing import Optional
-import matplotlib.pyplot as plt
 from typing import Tuple
+import warnings
+
+import matplotlib.pyplot as plt
 import numpy as np
 
 
@@ -10,10 +11,13 @@ def computeMarkerSize(
     ylim: Tuple[float, float],
     dx: float,
 ):
-    # We want to compute the marker size such for a plot with the given limits
-    # each marker appears as a circle with diameter approximately equal to dx
-    # xRange = xlim[1] - xlim[0]
-    # yRange = ylim[1] - ylim[0]
+    """Deprecated scatter sizing for callers that manage their own Matplotlib axes."""
+    warnings.warn(
+        "computeMarkerSize is deprecated. Use PlottingOptions(markerSize=None) "
+        "for automatic sizing or set markerSize explicitly in points squared.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
 
     axis.set_xlim(xlim)
     axis.set_ylim(ylim)

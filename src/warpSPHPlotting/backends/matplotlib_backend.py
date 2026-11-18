@@ -14,6 +14,7 @@ a method is actually called).
 from typing import Any, Dict, Optional, Tuple
 
 from .base import AbstractBackend
+from ._mosaic import mosaic_rows
 
 
 class MatplotlibBackend(AbstractBackend):
@@ -47,16 +48,30 @@ class MatplotlibBackend(AbstractBackend):
         opts = dict(backendOptions or {})
         if not opts.keys() & {"layout", "constrained_layout", "tight_layout"}:
             opts["layout"] = "constrained"
-        self._fig, self._axes = plt.subplot_mosaic(
-            mosaic,
-            figsize=figsize,
+        for name in ("figsize", "sharex", "sharey"):
+            opts.pop(name, None)
+        subplot_options = {
+            name: opts.pop(name)
+            for name in (
+                "width_ratios",
+                "height_ratios",
+                "empty_sentinel",
+                "subplot_kw",
+                "gridspec_kw",
+                "per_subplot_kw",
+            )
+            if name in opts
+        }
+        rows = mosaic_rows(mosaic)
+        sentinel = subplot_options.get("empty_sentinel", ".")
+        if sentinel != ".":
+            rows = [[sentinel if key == "." else key for key in row] for row in rows]
+        self._fig = plt.figure(figsize=figsize, **opts)
+        self._axes = self._fig.subplot_mosaic(
+            rows,
             sharex=sharex,
             sharey=sharey,
-            **{
-                k: v
-                for k, v in opts.items()
-                if k not in ("figsize", "sharex", "sharey")
-            },
+            **subplot_options,
         )
         if figTitle is not None:
             self._fig.suptitle(figTitle, fontsize=16)
@@ -64,6 +79,15 @@ class MatplotlibBackend(AbstractBackend):
 
     def get_axes(self) -> Dict[str, Any]:
         return self._axes
+
+    def _capture_views(self):
+        return {key: (ax.get_xlim(), ax.get_ylim()) for key, ax in self._axes.items()}
+
+    def _restore_views(self, views):
+        for key, (xlim, ylim) in views.items():
+            ax = self._axes[key]
+            ax.set_xlim(xlim)
+            ax.set_ylim(ylim)
 
     # ------------------------------------------------------------------
     # Per-panel rendering

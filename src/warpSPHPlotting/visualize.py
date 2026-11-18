@@ -2,6 +2,7 @@
 
 import copy
 import time
+from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple, Union
 import torch
@@ -25,12 +26,14 @@ def visualizeParticlesNew(
     from .backends._render_util import prepare_frame
     from .update import _renderFrame
 
-    opts = copy.deepcopy(options if options is not None else PlottingOptions())
-    for key, value in kwargs.items():
-        if not hasattr(opts, key):
-            raise TypeError(f"Unknown plotting option: {key}")
-        setattr(opts, key, value)
-    frame = _preparedFrame or prepare_frame(particleState, domain, quantity, opts)
+    frame = _preparedFrame
+    if frame is None:
+        opts = copy.copy(options) if options is not None else PlottingOptions()
+        for key, value in kwargs.items():
+            if not hasattr(opts, key):
+                raise TypeError(f"Unknown plotting option: {key}")
+            setattr(opts, key, value)
+        frame = prepare_frame(particleState, domain, quantity, opts)
     state = VisualizationState(fig, axis, frame.domain, frame.options, frame.assembled)
     result = _renderFrame(state, frame, initial=True)
     result._sourceDomain = domain
@@ -96,6 +99,7 @@ class PlotState:
     backendOptions: Optional[dict] = None
     _backend_instance: Any = field(default=None, repr=False, compare=False)
     _update_counter: int = field(default=0, repr=False, compare=False)
+    _figure_size: Tuple[float, float] = field(default=(7, 6), repr=False, compare=False)
 
     def updateTitle(self, newTitle: str):
         self.figTitle = newTitle
@@ -182,9 +186,11 @@ class PlotState:
         Use resetView=True for a new case or a one-off refit. Set the plotting
         option dynamicBounds=True to follow visible particle bounds each frame.
         """
-        from .state import snapshotParticleState, snapshotQuantity
+        from .state import snapshotDomain, snapshotParticleState, snapshotQuantity
 
-        pending_domain = newDomain if newDomain is not None else self.domain
+        pending_domain = (
+            snapshotDomain(newDomain) if newDomain is not None else self.domain
+        )
         pending_particles = (
             snapshotParticleState(newParticleState)
             if newParticleState is not None
@@ -204,7 +210,8 @@ class PlotState:
             replacements = dict(newQuantities)
         else:
             replacements = {k: newQuantities for k in self.plotStates}
-        unknown = replacements.keys() - self.plotStates.keys()
+        panel_options = newOptions or {}
+        unknown = (replacements.keys() | panel_options.keys()) - self.plotStates.keys()
         if unknown:
             raise KeyError(f"Unknown panels: {sorted(unknown)}")
         quantities = {
@@ -218,65 +225,110 @@ class PlotState:
         quantities.update(
             {key: snapshotQuantity(value) for key, value in replacements.items()}
         )
-        # Geometry changes affect all panels, even with a partial quantity update.
+        # Geometry changes affect all panels. Option overrides also target
+        # panels whose values were omitted from a partial quantity update.
         affected = (
             list(self.plotStates)
             if newDomain is not None or newParticleState is not None
-            else list(replacements)
+            else dict.fromkeys((*replacements, *panel_options))
         )
-        from .backends._render_util import prepare_frame
-
-        prepared_options = {}
-        frames = {}
-        spacing_cache = {}
-        for k in affected:
-            opts = copy.deepcopy(self.plotStates[k].options)
-            for name, value in dict((newOptions or {}).get(k, {}), **kwargs).items():
-                if not hasattr(opts, name):
-                    raise TypeError(f"Unknown plotting option: {name}")
-                setattr(opts, name, value)
-            # Validate every requested panel before mutating renderer state.
-            frames[k] = prepare_frame(
-                pending_particles,
-                pending_domain,
-                quantities[k],
-                opts,
-                _spacingCache=spacing_cache,
-            )
-            self._backend_instance.validate_frame(frames[k])
-            frames[k].resetView = resetView
-            prepared_options[k] = opts
-        for k in affected:
-            self.plotStates[k] = self._backend_instance.update_panel(
-                k,
-                self.plotStates[k],
-                particleState=pending_particles,
-                domain=pending_domain,
-                quantity=quantities[k],
-                options=prepared_options[k],
-                _preparedFrame=frames[k],
-            )
+        overrides = {k: dict(panel_options.get(k, {}), **kwargs) for k in affected}
+        counter = self._update_counter + int(bool(redraw))
+        draw_now = redraw and counter % max(int(redrawEvery), 1) == 0
+        self._update_panels(
+            pending_particles, pending_domain, quantities, overrides, resetView, draw_now
+        )
         self.domain, self.particleState, self.quantities = (
             pending_domain,
             pending_particles,
             quantities,
         )
-        self.options = {key: state.options for key, state in self.plotStates.items()}
 
-        # Flush the display after all panels are updated.
-        # For pyvista-static this captures a new screenshot; for trame it
-        # calls render(); for matplotlib it calls tight_layout() (no-op).
-        if self._backend_instance is not None and redraw:
-            n = max(int(redrawEvery), 1)
-            self._update_counter += 1
-            if self._update_counter % n == 0:
-                self._backend_instance.show()
+        self._update_counter = counter
 
         if yieldNotebookEvents or self.backend == "pyvista":
             _yield_notebook_events(yieldSeconds)
-        # if self.backend == 'matplotlib':
-        #     self.fig.canvas.draw()
-        #     self.fig.canvas.flush_events()
+
+    def _update_panels(
+        self, particles, domain, quantities, overrides, reset_view, redraw=False
+    ):
+        from .backends._render_util import prepare_frame
+
+        backend = self._backend_instance
+        if backend is None:
+            raise RuntimeError(
+                "No backend instance available. Create a new plot with visualize()."
+            )
+        frames = {}
+        spacing_cache = {}
+        previous_options = {key: state.options for key, state in self.plotStates.items()}
+        for key, changes in overrides.items():
+            options = copy.copy(previous_options[key])
+            for name, value in changes.items():
+                if not hasattr(options, name):
+                    raise TypeError(f"Unknown plotting option: {name}")
+                setattr(options, name, value)
+            frame = prepare_frame(
+                particles, domain, quantities[key], options, _spacingCache=spacing_cache
+            )
+            backend.validate_frame(frame)
+            frame.resetView = reset_view
+            frames[key] = frame
+        views = backend._capture_views() if frames else None
+        try:
+            for key, frame in frames.items():
+                self.plotStates[key] = backend.update_panel(
+                    key,
+                    self.plotStates[key],
+                    particleState=particles,
+                    domain=domain,
+                    quantity=quantities[key],
+                    options=frame.options,
+                    _preparedFrame=frame,
+                )
+            if redraw:
+                backend.show()
+        except Exception:
+            if frames:
+                self._restore_figure(previous_options, views)
+            raise
+        self.options = {key: state.options for key, state in self.plotStates.items()}
+
+    def _restore_figure(self, options, views):
+        # A failed renderer may have left unregistered or detached artists.
+        # Restore the last successful data on a fresh renderer.
+        with suppress(Exception):
+            self.close()
+        restored = None
+        try:
+            restored = visualize(
+                self.particleState,
+                self.domain,
+                self.quantities,
+                options,
+                mosaic=self.mosaic,
+                figsize=self._figure_size,
+                sharex=self.sharex,
+                sharey=self.sharey,
+                figTitle=self.figTitle,
+                backend=self.backend,
+                backendOptions=self.backendOptions,
+            )
+            restored._backend_instance._restore_views(views)
+            restored.show()
+        except Exception as recovery_error:
+            if restored is not None:
+                with suppress(Exception):
+                    restored.close()
+            self.fig = self._backend_instance = None
+            self.axes = {}
+            self.plotStates = {}
+            raise RuntimeError(
+                "The plot update failed and the previous figure could not be restored. "
+                "Create a new plot with visualize()."
+            ) from recovery_error
+        self.fig, self.axes, self.plotStates = restored.fig, restored.axes, restored.plotStates
+        self._backend_instance = restored._backend_instance
 
     def updatePlot(
         self,
@@ -284,43 +336,37 @@ class PlotState:
         newOptions: Optional[Dict[str, Any]] = None,
         **kwargs,
     ):
-        if isinstance(key, list):
-            for k in key:
-                self.updatePlot(k, newOptions, **kwargs)
+        """Apply the same option overrides to one or more panels."""
+        keys = key if isinstance(key, list) else [key]
+        quantities = {
+            name: (
+                self.quantities[name]
+                if isinstance(self.quantities, dict)
+                else self.quantities
+            )
+            for name in keys
+        }
+        if self._backend_instance is not None:
+            changes = dict(newOptions or {}, **kwargs)
+            reset_view = changes.pop("resetView", False)
+            self._update_panels(
+                self.particleState,
+                self.domain,
+                quantities,
+                {name: changes for name in keys},
+                reset_view,
+            )
             return
 
-        panel_state = self.plotStates[key]
-        particleState = self.particleState
-        quantity = (
-            self.quantities[key]
-            if isinstance(self.quantities, dict)
-            else self.quantities
-        )
-
-        if self._backend_instance is not None:
-            updatedState = self._backend_instance.update_panel(
-                key,
-                panel_state,
-                particleState=particleState,
+        for name in keys:
+            self.plotStates[name] = updatePlot(
+                self.plotStates[name],
+                particles=self.particleState,
                 domain=self.domain,
-                quantity=quantity,
-                options=panel_state.options,
-                **newOptions if newOptions is not None else {},
+                quantity=quantities[name],
+                **(newOptions or {}),
                 **kwargs,
             )
-        else:
-            # Fallback: direct matplotlib updatePlot (keeps backward-compat if
-            # PlotState was constructed without a backend instance).
-            updatedState = updatePlot(
-                panel_state,
-                particles=particleState,
-                domain=self.domain,
-                quantity=quantity,
-                options=panel_state.options,
-                **newOptions if newOptions is not None else {},
-                **kwargs,
-            )
-        self.plotStates[key] = updatedState
 
 
 def visualize(
@@ -350,11 +396,12 @@ def visualize(
     """
     from .backends.factory import get_backend, select_backend
 
-    from .state import snapshotParticleState, snapshotQuantity
+    from .state import snapshotDomain, snapshotParticleState, snapshotQuantity
     from .backends._mosaic import parse_mosaic
     from .backends._render_util import prepare_frame
 
     visParticleState = snapshotParticleState(particleState)
+    domain = snapshotDomain(domain)
     quantities = snapshotQuantity(quantities)
     _, panel_keys, _ = parse_mosaic(mosaic)
     frames = {}
@@ -371,31 +418,36 @@ def visualize(
     be = get_backend(backend, backendOptions)
     for frame in frames.values():
         be.validate_frame(frame)
-    fig = be.create_figure(
-        mosaic=mosaic,
-        figsize=figsize,
-        sharex=sharex,
-        sharey=sharey,
-        figTitle=figTitle,
-        backendOptions=backendOptions,
-    )
-    axis = be.get_axes()
-
-    plotStates = {}
-    for key in axis:
-        panel_state = be.render_panel(
-            key,
-            particleState=visParticleState,
-            domain=domain,
-            quantity=quantities[key] if isinstance(quantities, dict) else quantities,
-            options=plotOptions[key] if isinstance(plotOptions, dict) else plotOptions,
-            _preparedFrame=frames[key],
+    try:
+        fig = be.create_figure(
+            mosaic=mosaic,
+            figsize=figsize,
+            sharex=sharex,
+            sharey=sharey,
+            figTitle=figTitle,
+            backendOptions=backendOptions,
         )
-        plotStates[key] = panel_state
+        axis = be.get_axes()
+        plotStates = {
+            key: be.render_panel(
+                key,
+                particleState=visParticleState,
+                domain=domain,
+                quantity=quantities[key] if isinstance(quantities, dict) else quantities,
+                options=frames[key].options,
+                _preparedFrame=frames[key],
+            )
+            for key in axis
+        }
 
-    if backend == "matplotlib" and fig.get_layout_engine() is None:
-        fig.tight_layout()
-    be.show()
+        if backend == "matplotlib" and fig.get_layout_engine() is None:
+            fig.tight_layout()
+        be.show()
+    except BaseException:
+        # The caller never receives a PlotState to close after a failed draw.
+        with suppress(Exception):
+            be.close()
+        raise
 
     return PlotState(
         fig=fig,
@@ -412,4 +464,5 @@ def visualize(
         backend=str(getattr(backend, "value", backend)).lower(),
         backendOptions=backendOptions,
         _backend_instance=be,
+        _figure_size=figsize,
     )

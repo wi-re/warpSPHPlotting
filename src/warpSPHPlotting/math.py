@@ -1,7 +1,5 @@
 from typing import List
 import matplotlib.colors as colors
-from matplotlib.collections import PathCollection
-from matplotlib.colorbar import Colorbar
 import torch
 import numpy as np
 from .options import PlottingOptions

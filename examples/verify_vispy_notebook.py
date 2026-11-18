@@ -19,7 +19,7 @@ import torch
 import vispy.app
 import warp as wp
 
-from verify_notebook_camera import load_frame
+from _recordings import load_frame
 from warpSPHPlotting import GridVisualization, Mapping, PlottingOptions, visualize
 
 

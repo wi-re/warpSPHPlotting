@@ -21,11 +21,11 @@ not missing files to download from this repository.
 Install the plotting dependencies from the repository root. Real trajectories
 also require the optional sibling warpSPH frontend and its bootstrap environment.
 Without recordings, the interactive notebook offers an explicitly labeled
-analytical Taylor–Green fallback. Use this command to regenerate the four
-recordings used by the replay checks:
+analytical Taylor–Green fallback. To regenerate the four recordings used by
+the replay checks, point the tools at a fresh development root:
 
 ```bash
-export WARPSPH_DEVELOPMENT_ROOT="${WARPSPH_DEVELOPMENT_ROOT:-$PWD/../warpSPHDevelopment}"
+export WARPSPH_DEVELOPMENT_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/warpsph-recordings.XXXXXXXX")"
 pip install -e '.[dev,plot-all]'
 python examples/regenerate_frontends.py --dry-run
 python examples/regenerate_frontends.py
@@ -40,20 +40,29 @@ results. Keep significant historical runs under distinct output directories.
 Renderer-only examples and regressions need no saved frontend data:
 
 ```bash
-python examples/quickstart.py --backend matplotlib
-python examples/colorbar_layout.py --backend pyvista
-python examples/three_dimensions.py --backend pyvista
-pytest -q tests
+export MPLBACKEND=Agg EGL_PLATFORM=surfaceless PYVISTA_OFF_SCREEN=true
+export VTK_DEFAULT_OPENGL_WINDOW=vtkEGLRenderWindow
+evidence="${WARPSPH_DEVELOPMENT_ROOT:-$PWD/../warpSPHDevelopment}/plotting/reports"
+mkdir -p "$evidence"
+run="$(mktemp -d "$evidence/render.XXXXXXXX")"
+python examples/quickstart.py --backend matplotlib --output "$run/quickstart"
+python examples/colorbar_layout.py --backend pyvista --output "$run/colorbar.png"
+python examples/three_dimensions.py --backend pyvista --output "$run/3d"
+python -m pytest -q -rs tests
 ```
 
-After generating or restoring recordings:
+The offscreen settings match [CI](../.github/workflows/tests.yml) and require a
+working EGL driver for PyVista and Vispy. After generating or restoring the
+recordings, use fresh output paths within the development archive:
 
 ```bash
-python examples/verify_viewport.py
-python examples/verify_marrone_sizing.py
-python examples/verify_vispy_notebook.py
-python examples/verify_notebook_camera.py --with-vispy
-python examples/verify_sizing_preparation.py
+evidence="${WARPSPH_DEVELOPMENT_ROOT:-$PWD/../warpSPHDevelopment}/plotting/reports"
+run="$(mktemp -d "$evidence/replay.XXXXXXXX")"
+python examples/verify_viewport.py --output "$run/viewport"
+python examples/verify_marrone_sizing.py --output "$run/marrone-sizing"
+python examples/verify_vispy_notebook.py --output "$run/vispy-notebook"
+python examples/verify_notebook_camera.py --with-vispy --output "$run/notebook-camera"
+python examples/verify_sizing_preparation.py --output "$run/sizing-preparation"
 ```
 
 Notebook renderers need their widget/trame dependencies and a working graphics

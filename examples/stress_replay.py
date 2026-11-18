@@ -10,11 +10,11 @@ import gc
 import json
 from pathlib import Path
 from _artifacts import evidence_dir
+from _recordings import load_snapshot
 import time
 import numpy as np
 import torch
 from PIL import Image
-from warpSPHCore import ParticleState, DomainDescription
 from warpSPHPlotting import (
     visualize,
     PlottingOptions,
@@ -25,24 +25,6 @@ from warpSPHPlotting import (
     waitForExports,
 )
 from _verification_metrics import resident_bytes, scene_counts
-
-
-def load(path):
-    with np.load(path) as data:
-        p = ParticleState(
-            **{
-                n: torch.from_numpy(data[n].copy())
-                for n in ("positions", "supports", "masses", "densities", "kinds")
-            }
-        )
-        v = torch.from_numpy(data["velocities"].copy())
-        d = DomainDescription(
-            torch.from_numpy(data["domain_min"].copy()),
-            torch.from_numpy(data["domain_max"].copy()),
-            torch.from_numpy(data["periodic"].copy()),
-            2,
-        )
-    return p, v, d
 
 
 def camera_state(plot):
@@ -151,7 +133,7 @@ def main():
         ]
     out = args.output / args.backend
     (out / "frames").mkdir(parents=True, exist_ok=True)
-    p, v, d = load(ordered[0])
+    p, d, v = load_snapshot(ordered[0])
     opts = {
         "A": PlottingOptions(
             mapping=Mapping.L2,
@@ -190,7 +172,7 @@ def main():
     try:
         for i in range(args.frames):
             path = ordered[i % len(ordered)]
-            p, v, d = load(path)
+            p, d, v = load_snapshot(path)
             # A full cycle creates/removes grids, streamlines and bars, and
             # alternates active/passive walls. State is reused throughout.
             mode = (i // 125) % 4

@@ -91,9 +91,11 @@ if [[ -d .git ]]; then
     fi
 fi
 
-rm -rf build dist
-"$python_bin" -m build
-"$python_bin" -m twine check dist/*
+artifact_dir="$(mktemp -d "${TMPDIR:-/tmp}/warpsph-plotting-release.XXXXXXXX")"
+"$python_bin" -m build --outdir "$artifact_dir"
+printf 'Release artifacts are in %s\n' "$artifact_dir"
+artifacts=("$artifact_dir"/*)
+"$python_bin" -m twine check "${artifacts[@]}"
 
 upload_args=("$python_bin" -m twine upload)
 if [[ $skip_existing -eq 1 ]]; then
@@ -102,14 +104,14 @@ fi
 
 if [[ "$repository" == "pypi" ]]; then
     if [[ -n "${PYPI_TOKEN:-}" ]]; then
-        TWINE_USERNAME="__token__" TWINE_PASSWORD="$PYPI_TOKEN" "${upload_args[@]}" --repository-url "$repository_url" dist/*
+        TWINE_USERNAME="__token__" TWINE_PASSWORD="$PYPI_TOKEN" "${upload_args[@]}" --repository-url "$repository_url" "${artifacts[@]}"
     else
-        "${upload_args[@]}" --repository pypi dist/*
+        "${upload_args[@]}" --repository pypi "${artifacts[@]}"
     fi
 else
     if [[ -n "${TEST_PYPI_TOKEN:-}" ]]; then
-        TWINE_USERNAME="__token__" TWINE_PASSWORD="$TEST_PYPI_TOKEN" "${upload_args[@]}" --repository-url "$repository_url" dist/*
+        TWINE_USERNAME="__token__" TWINE_PASSWORD="$TEST_PYPI_TOKEN" "${upload_args[@]}" --repository-url "$repository_url" "${artifacts[@]}"
     else
-        "${upload_args[@]}" --repository testpypi dist/*
+        "${upload_args[@]}" --repository testpypi "${artifacts[@]}"
     fi
 fi

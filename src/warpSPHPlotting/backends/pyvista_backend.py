@@ -14,8 +14,8 @@ import torch
 from .base import AbstractBackend
 from ._render_util import prepare_frame, view_needs_refit, view_domain
 from ..enumTypes import VisualizeOptions
+from ..colorMaps import _cmap_name
 from .._sizing import particle_diameter, explicit_pixel_size
-from ..math import getSharedBounds
 from ._mosaic import parse_mosaic
 from ._trame_context import register_trame_window, serialized_notebook_render
 
@@ -71,6 +71,7 @@ class PyVistaBackend(AbstractBackend):
         self._render_lock = threading.RLock()
         self._trame_context_guard = None
         self._plotter = None
+        self._layout_observer = None
         self._axes = {}
         self._shown = False
         self._display_handle = None
@@ -167,6 +168,20 @@ class PyVistaBackend(AbstractBackend):
 
     def get_axes(self):
         return self._axes
+
+    def _capture_views(self):
+        with self._render_lock:
+            return {
+                key: self._plotter.renderers[row * self._shape[1] + col].camera.copy()
+                for key, (row, col) in self._axes.items()
+            }
+
+    def _restore_views(self, views):
+        with self._render_lock:
+            for key, saved in views.items():
+                row, col = self._axes[key]
+                camera = self._plotter.renderers[row * self._shape[1] + col].camera
+                camera.DeepCopy(saved)
 
     @serialized_notebook_render
     def render_panel(
@@ -355,7 +370,6 @@ class PyVistaBackend(AbstractBackend):
 
     def _render(self, key, s, f, initial=False):
         import pyvista as pv
-        from ..grid import mapFrameToGrid, gridDisplayBounds
 
         self._plotter.subplot(s.row, s.col)
         opts = f.options
@@ -364,23 +378,11 @@ class PyVistaBackend(AbstractBackend):
         changed = initial or view_needs_refit(
             s.domain, f, getattr(s, "displayAxes", None)
         )
-        cmap = opts.colorMap.value + ("_r" if opts.flipColorMap else "")
-        fq, bq, norm = f.sharedBounds or getSharedBounds(
-            (
-                f.fluid.quantities
-                if opts.fluidVisualization == VisualizeOptions.Visualize
-                else None
-            ),
-            (
-                f.boundary.quantities
-                if opts.boundaryVisualization == VisualizeOptions.Visualize
-                else None
-            ),
-            opts,
-        )
+        cmap = _cmap_name(opts)
         if opts.gridVisualization:
-            gs, gq, n, ext = mapFrameToGrid(f, f.particles.quantities)
-            qs, norm = gridDisplayBounds(gq, ext, opts)
+            gs, gq, n, ext, (qs, norm) = f.grid_data()
+        else:
+            fq, bq, norm = f.scatter_bounds()
         signature = (
             None
             if norm is None
@@ -478,7 +480,7 @@ class PyVistaBackend(AbstractBackend):
                     )
                 setattr(s, f"mesh_{kind}", mesh)
                 setattr(s, f"actor_{kind}", actor)
-        if opts.plotDomain:
+        if opts.plotDomain and (changed or f"domain_{key}" not in s.actors):
             mn = f.domain.min.cpu().numpy()
             mx = f.domain.max.cpu().numpy()
             if f.domain.dim == 2:
@@ -497,18 +499,17 @@ class PyVistaBackend(AbstractBackend):
                 box = pv.Box(
                     bounds=np.column_stack((mn, mx)).ravel()
                 ).extract_feature_edges()
-            if changed or f"domain_{key}" not in s.actors:
-                self._remove(s, f"domain_{key}")
-                s.actors[f"domain_{key}"] = self._plotter.add_mesh(
-                    box,
-                    color="blue",
-                    line_width=1,
-                    name=f"domain_{key}",
-                    reset_camera=False,
-                    render=False,
-                    lighting=False,
-                )
-        else:
+            self._remove(s, f"domain_{key}")
+            s.actors[f"domain_{key}"] = self._plotter.add_mesh(
+                box,
+                color="blue",
+                line_width=1,
+                name=f"domain_{key}",
+                reset_camera=False,
+                render=False,
+                lighting=False,
+            )
+        elif not opts.plotDomain:
             self._remove(s, f"domain_{key}")
         title = opts.plotTitle or ""
         if s.title is None:
@@ -547,7 +548,7 @@ class PyVistaBackend(AbstractBackend):
                 )
             from ..streamLines import streamlineSegments
 
-            vg, vq, vn, ve = mapFrameToGrid(f, f.streamlineQuantity)
+            vg, vq, vn, ve = f.streamline_grid()
             segments = streamlineSegments(vg, vq, vn, ve)
             self._remove(s, f"stream_{key}")
             if len(segments):
@@ -1030,7 +1031,9 @@ class PyVistaBackend(AbstractBackend):
             if self._trame_context_guard is not None:
                 self._trame_context_guard.remove(self._plotter.render_window)
                 self._trame_context_guard = None
-            self._plotter.render_window.RemoveObserver(self._layout_observer)
+            if self._layout_observer is not None:
+                self._plotter.render_window.RemoveObserver(self._layout_observer)
+                self._layout_observer = None
             self._plotter.close()
             self._states.clear()
             self._title_actor = self._title_renderer = None

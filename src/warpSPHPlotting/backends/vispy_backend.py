@@ -1,4 +1,4 @@
-"""Vispy rendering backend (Phase 4).
+"""Vispy rendering backend.
 
 Uses a vispy scene canvas with per-panel ``ViewBox`` widgets arranged in a
 grid to replicate matplotlib's subplot-mosaic layout.  Particles are rendered
@@ -45,19 +45,21 @@ Limits and dependencies
 from __future__ import annotations
 
 import contextlib
+import copy
 import io as _io
 import os as _os
 import sys as _sys
 import threading
 from functools import wraps
 import numpy as np
-import torch
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Dict, Optional, Tuple
 
 from .base import AbstractBackend
+from ._render_util import prepare_frame, view_domain, view_needs_refit
 from .asyncExport import submitImageWrite
 from ..enumTypes import VisualizeOptions
+from ..colorMaps import _cmap_name
 from ..options import PlottingOptions
 from .._sizing import particle_diameter, explicit_pixel_size
 
@@ -98,6 +100,8 @@ class VispyVisualizationState:
     title_visual: Any = None
     stream_visual: Any = None
     cached_colorbar: Any = None
+    colorbar_cmap: Optional[str] = None
+    colorbar_limits: Optional[Tuple[float, float]] = None
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -113,22 +117,6 @@ def _to_3d(positions) -> np.ndarray:
     if pts.shape[1] == 2:
         pts = np.column_stack([pts, np.zeros(len(pts), dtype=np.float32)])
     return pts
-
-
-def _parse_mosaic(mosaic: str) -> Tuple[Tuple[int, int], Dict[str, Tuple[int, int]]]:
-    """Parse a matplotlib mosaic string → (nrows, ncols), {label: (row, col)}.
-
-    Handles simple rectangular mosaics like ``'AB'`` or ``'AB\\nCD'``.
-    """
-    rows = [r for r in mosaic.strip().split("\n") if r.strip()]
-    nrows = len(rows)
-    ncols = max(len(r) for r in rows)
-    label_to_pos: Dict[str, Tuple[int, int]] = {}
-    for r, row_str in enumerate(rows):
-        for c, label in enumerate(row_str):
-            if label.strip() and label not in label_to_pos:
-                label_to_pos[label] = (r, c)
-    return (nrows, ncols), label_to_pos
 
 
 @contextlib.contextmanager
@@ -239,10 +227,6 @@ def _scalars_to_rgba(q_clipped: np.ndarray, norm, cmap_name: str) -> np.ndarray:
     normed = np.ma.filled(norm(q_flat), np.nan)
     normed = np.clip(normed, 0.0, 1.0)
     return cmap(normed).astype(np.float32)
-
-
-def _cmap_name(options: PlottingOptions) -> str:
-    return options.colorMap.value + ("_r" if options.flipColorMap else "")
 
 
 def _marker_sizes(options, fluid, boundary, default_pixel_size):
@@ -421,13 +405,12 @@ def _camera_rect_is_degenerate(view: Any, eps: float = 1e-12) -> bool:
 
 
 def _grid_to_rgba_image(
-    gridState: Any,
-    gridQuantity: Any,
+    qs,
+    norm,
     nxs: Tuple[int, int],
     gridExtent: Any,
-    opts: PlottingOptions,
     cmap_name: str,
-) -> Tuple[np.ndarray, Tuple[float, float, float, float]]:
+):
     """Build a (ny, nx, 4) RGBA float32 image from ``mapToGrid`` output.
 
     Returns
@@ -443,9 +426,6 @@ def _grid_to_rgba_image(
     x-index — the correct layout for a vispy ``Image`` visual whose column
     axis is x and row axis is y.
     """
-    from ..grid import gridDisplayBounds
-
-    qs, norm = gridDisplayBounds(gridQuantity, gridExtent, opts)
     nx, ny = nxs[0], nxs[1]
 
     # Reshape: ij-order (nx, ny) → transpose → (ny, nx) = (H, W)
@@ -608,30 +588,6 @@ def _in_ipykernel() -> bool:
         return ip is not None and "IPKernelApp" in getattr(ip, "config", {})
     except Exception:
         return False
-
-
-def _sharedMarkerBounds(fluid, boundary, opts):
-    """`math.getSharedBounds` for the two marker sets, honouring Hide/Passive.
-
-    A set that is hidden, drawn passive (flat grey), or empty contributes
-    nothing to the norm -- it is not coloured by the quantity, so letting its
-    values set the range would stretch the map for no visible gain.
-    """
-    from ..math import getSharedBounds  # noqa: PLC0415
-
-    coloured = (VisualizeOptions.Hide, VisualizeOptions.Passive)
-    fluidQuantities = (
-        fluid.quantities
-        if opts.fluidVisualization not in coloured and fluid.positions.shape[0] > 0
-        else None
-    )
-    boundaryQuantities = (
-        boundary.quantities
-        if opts.boundaryVisualization not in coloured
-        and boundary.positions.shape[0] > 0
-        else None
-    )
-    return getSharedBounds(fluidQuantities, boundaryQuantities, opts)
 
 
 def _no_display_available() -> bool:
@@ -913,6 +869,18 @@ class VispyBackend(AbstractBackend):
     def get_axes(self) -> Dict[str, Tuple[int, int]]:
         return self._axes
 
+    def _capture_views(self):
+        with self._canvas_access.lock:
+            return {
+                key: copy.deepcopy(view.camera.get_state())
+                for key, view in self._views.items()
+            }
+
+    def _restore_views(self, views):
+        with self._canvas_access.lock:
+            for key, saved in views.items():
+                self._views[key].camera.set_state(saved)
+
     # -------------------------------------------------------------------------
     # Per-panel rendering
     # -------------------------------------------------------------------------
@@ -927,198 +895,27 @@ class VispyBackend(AbstractBackend):
         options: PlottingOptions,
         _preparedFrame=None,
     ) -> VispyVisualizationState:
-        import vispy.scene.visuals as visuals  # noqa: PLC0415
-
-        from ._render_util import prepare_frame  # noqa: PLC0415
-
-        view = self._views[panel_key]
-
-        # ── preprocessing ────────────────────────────────────────────────────
         frame = _preparedFrame or prepare_frame(
             particleState, domain, quantity, options
         )
-        domain_, opts, assembled, rotated_q, fluid, boundary, ghost = (
-            frame.domain,
-            frame.options,
-            frame.assembled,
-            frame.particles.quantities,
-            frame.fluid,
-            frame.boundary,
-            frame.ghost,
-        )
-        if opts.gridVisualization is not None and domain_.dim != 2:
-            raise ValueError(
-                "Vispy grid rendering currently requires a 2D domain; use PyVista for 3D grids."
-            )
-
-        cmap = _cmap_name(opts)
-
-        marker_scaling, fluid_size, boundary_size = _marker_sizes(
-            opts, fluid, boundary, self._point_size
-        )
-
-        # ── camera ────────────────────────────────────────────────────────────
-        view.camera = "panzoom" if domain_.dim == 2 else _turntable_camera(domain_)
-        if domain_.dim == 2:
-            view.camera.aspect = 1.0  # enforce equal x/y scale
-
-        for i, axis_widget in enumerate(self._axisWidgets[panel_key]):
-            axis_widget.visible = domain_.dim == 2
-            if domain_.dim == 2:
-                axis_widget.axis.axis_label = "XYZ"[(frame.displayAxes or [0, 1])[i]]
-                axis_widget.link_view(view)
-        # ── panel title ───────────────────────────────────────────────────────
-        title_visual = self._panel_titles[panel_key]
-        title_visual.text = opts.plotTitle or ""
-        title_visual.height_min = title_visual.height_max = 26 if opts.plotTitle else 0
-
-        # ── domain bounding box ────────────────────────────────────────────────
-        domain_lines = None
-        if opts.plotDomain:
-            if domain_.dim == 2:
-                line_pts = _domain_line_positions_2d(domain_)
-                domain_lines = visuals.Line(
-                    line_pts, color="blue", connect="strip", parent=view.scene
-                )
-            else:
-                line_pts = _domain_line_positions_3d(domain_)
-                domain_lines = visuals.Line(
-                    line_pts, color="blue", connect="segments", parent=view.scene
-                )
-            domain_lines.order = 20
-            if domain_.dim == 2:
-                domain_lines.set_gl_state("translucent", depth_test=False)
-
-        # ── grid or scatter path ───────────────────────────────────────────────
-        markers_fluid, markers_boundary, image_grid = None, None, None
-        # Set on the marker path below; stays None on the grid path, where
-        # the colorbar takes its range from the grid norm instead.
-        fluidQs = boundaryQs = sharedNorm = None
-
-        if opts.gridVisualization is not None:
-            # ── grid (Image visual) ───────────────────────────────────────────
-            from ..grid import mapFrameToGrid, gridDisplayBounds  # noqa: PLC0415
-
-            gridState, gridQuantity, nxs, gridExtent = mapFrameToGrid(frame, rotated_q)
-
-            rgba_img, (ox, oy, dx, dy) = _grid_to_rgba_image(
-                gridState, gridQuantity, nxs, gridExtent, opts, cmap
-            )
-            image_grid = visuals.Image(rgba_img, parent=view.scene)
-            image_grid.set_gl_state("translucent", depth_test=False)
-            _position_image(image_grid, ox, oy, dx, dy)
-
-        else:
-            # One norm across fluid AND boundary -- see `math.getSharedBounds`.
-            # Normalising them separately and drawing both through the same
-            # colormap makes wall colours incomparable to fluid colours.
-            fluidQs, boundaryQs, sharedNorm = frame.sharedBounds or _sharedMarkerBounds(
-                fluid, boundary, opts
-            )
-
-            # ── fluid markers ─────────────────────────────────────────────────
-            if (
-                opts.fluidVisualization != VisualizeOptions.Hide
-                and fluid.positions.shape[0] > 0
-            ):
-                pts = _to_3d(fluid.positions)
-                if opts.fluidVisualization == VisualizeOptions.Passive:
-                    face_color = np.tile(
-                        np.array([0.5, 0.5, 0.5, 0.5], dtype=np.float32), (len(pts), 1)
-                    )
-                else:
-                    face_color = _scalars_to_rgba(fluidQs, sharedNorm, cmap)
-                markers_fluid = visuals.Markers(antialias=0, parent=view.scene)
-                markers_fluid.scaling = marker_scaling
-                markers_fluid.set_data(
-                    pts,
-                    face_color=face_color,
-                    edge_color=face_color,
-                    size=fluid_size,
-                    edge_width=0,
-                )
-
-            # ── boundary markers ──────────────────────────────────────────────
-            if (
-                opts.boundaryVisualization != VisualizeOptions.Hide
-                and boundary.positions.shape[0] > 0
-            ):
-                pts = _to_3d(boundary.positions)
-                if opts.boundaryVisualization == VisualizeOptions.Passive:
-                    face_color = np.tile(
-                        np.array([0.5, 0.5, 0.5, 0.5], dtype=np.float32), (len(pts), 1)
-                    )
-                else:
-                    face_color = _scalars_to_rgba(boundaryQs, sharedNorm, cmap)
-                markers_boundary = visuals.Markers(antialias=0, parent=view.scene)
-                markers_boundary.scaling = marker_scaling
-                markers_boundary.set_data(
-                    pts,
-                    face_color=face_color,
-                    edge_color=face_color,
-                    size=boundary_size,
-                    edge_width=0,
-                )
-
-        # ── camera fit ────────────────────────────────────────────────────────
-        from ._render_util import view_domain
-
-        _fit_camera_to_domain(view, view_domain(frame), margin=opts.domainEpsilon)
-
-        # ── colorbar ──────────────────────────────────────────────────────────
-        colorbar_widget = None
-        if opts.showColorBar:
-            # Determine which scalar range and cmap to use for the colorbar.
-            # Prefer the fluid (active) range; fall back to grid range.
-
-            cb_range: Optional[Tuple[float, float]] = None
-            cb_cmap = cmap
-            if opts.gridVisualization is not None:
-                # Derive range from the grid quantity's norm so the colorbar
-                # always reflects the actual data limits, not the normalised
-                # [0, 1] interval.
-                if image_grid is not None:
-                    _, grid_norm = gridDisplayBounds(gridQuantity, gridExtent, opts)
-                    cb_range = (
-                        (float(grid_norm.vmin), float(grid_norm.vmax))
-                        if grid_norm is not None
-                        else None
-                    )
-            elif sharedNorm is not None:
-                # The same norm both marker sets were coloured with, so the bar
-                # describes every particle on screen rather than just the fluid.
-                cb_range = (float(sharedNorm.vmin), float(sharedNorm.vmax))
-
-            if cb_range is not None:
-                colorbar_widget = _make_colorbar(cb_cmap, cb_range)
-                self._subgrids[panel_key].add_widget(colorbar_widget, row=1, col=2)
-
         state = VispyVisualizationState(
             canvas=self._canvas,
-            view=view,
-            markers_fluid=markers_fluid,
-            markers_boundary=markers_boundary,
-            domain_lines=domain_lines,
-            image_grid=image_grid,
-            colorbar=colorbar_widget,
-            domain=domain_,
-            options=opts,
-            fluidParticles=fluid,
-            boundaryParticles=boundary,
-            ghostParticles=ghost,
-            assembledQuantity=assembled,
-            rotatedQuantities=rotated_q,
-            title_visual=title_visual,
+            view=self._views[panel_key],
+            markers_fluid=None,
+            markers_boundary=None,
+            domain_lines=None,
+            image_grid=None,
+            colorbar=None,
+            domain=frame.domain,
+            options=frame.options,
+            fluidParticles=frame.fluid,
+            boundaryParticles=frame.boundary,
+            ghostParticles=frame.ghost,
+            assembledQuantity=frame.assembled,
+            rotatedQuantities=frame.particles.quantities,
+            title_visual=self._panel_titles[panel_key],
         )
-        state.cameraGroup = (
-            domain_.dim,
-            tuple(frame.displayAxes or range(domain_.dim)),
-        )
-        state.displayAxes = tuple(frame.displayAxes or range(domain_.dim))
-        self._states[panel_key] = state
-        self._link_compatible_cameras()
-        self._update_streamlines(state, frame)
-        return state
+        return self._render(panel_key, state, frame, initial=True)
 
     @_serialized_canvas
     def update_panel(
@@ -1131,263 +928,176 @@ class VispyBackend(AbstractBackend):
         options: PlottingOptions,
         **kwargs: Any,
     ) -> VispyVisualizationState:
-        import copy as _copy  # noqa: PLC0415
-        import vispy.scene.visuals as visuals  # noqa: PLC0415
+        frame = kwargs.pop("_preparedFrame", None)
+        if frame is None:
+            if kwargs:
+                options = copy.copy(options)
+                for name, value in kwargs.items():
+                    if hasattr(options, name):
+                        setattr(options, name, value)
+            frame = prepare_frame(particleState, domain, quantity, options)
+        result = self._render(panel_key, panel_state, frame)
+        self._canvas.update()
+        return result
 
-        from ._render_util import (
-            prepare_frame,
-            view_needs_refit,
-            view_domain,
-        )  # noqa: PLC0415
+    def _render(self, key, state, frame, initial=False):
+        from vispy.scene import visuals
 
-        cached_frame = kwargs.pop("_preparedFrame", None)
-        old_domain = panel_state.domain
-        # Apply any option overrides passed as keyword arguments
-        if kwargs:
-            options = _copy.deepcopy(options)
-            for k, v in kwargs.items():
-                if hasattr(options, k):
-                    setattr(options, k, v)
-
-        frame = cached_frame or prepare_frame(particleState, domain, quantity, options)
-        domain_, opts, assembled, rotated_q, fluid, boundary, ghost = (
-            frame.domain,
-            frame.options,
-            frame.assembled,
-            frame.particles.quantities,
-            frame.fluid,
-            frame.boundary,
-            frame.ghost,
-        )
-        if opts.gridVisualization is not None and domain_.dim != 2:
+        domain, opts, view = frame.domain, frame.options, state.view
+        if opts.gridVisualization is not None and domain.dim != 2:
             raise ValueError(
                 "Vispy grid rendering currently requires a 2D domain; use PyVista for 3D grids."
             )
 
-        cmap = _cmap_name(opts)
-
-        marker_scaling, fluid_size, boundary_size = _marker_sizes(
-            opts, fluid, boundary, self._point_size
-        )
-
-        view = panel_state.view
-        if old_domain.dim != domain_.dim:
-            self._unlink_camera(view.camera)
-            view.camera = "panzoom" if domain_.dim == 2 else _turntable_camera(domain_)
-            if domain_.dim == 2:
+        axes = tuple(frame.displayAxes or range(domain.dim))
+        if initial or state.domain.dim != domain.dim:
+            if not initial:
+                self._unlink_camera(view.camera)
+            view.camera = "panzoom" if domain.dim == 2 else _turntable_camera(domain)
+            if domain.dim == 2:
                 view.camera.aspect = 1.0
-        group = (domain_.dim, tuple(frame.displayAxes or range(domain_.dim)))
-        if group != getattr(panel_state, "cameraGroup", None):
+        group = (domain.dim, axes)
+        if not initial and group != state.cameraGroup:
             self._unlink_camera(view.camera)
-            panel_state.cameraGroup = group
+            state.cameraGroup = group
             self._link_compatible_cameras()
-        for i, axis_widget in enumerate(self._axisWidgets[panel_key]):
-            axis_widget.visible = domain_.dim == 2
-            if domain_.dim == 2:
-                label = "XYZ"[(frame.displayAxes or [0, 1])[i]]
+        for i, axis_widget in enumerate(self._axisWidgets[key]):
+            axis_widget.visible = domain.dim == 2
+            if domain.dim == 2:
+                label = "XYZ"[axes[i]]
                 if axis_widget.axis.axis_label != label:
                     axis_widget.axis.axis_label = label
                 axis_widget.link_view(view)
 
-        # Set on the marker path below; stays None on the grid path, where the
-        # colorbar takes its range from the grid norm instead.
-        fluidQs = boundaryQs = sharedNorm = None
-
+        cmap = _cmap_name(opts)
         if opts.gridVisualization is not None:
-            for marker in (panel_state.markers_fluid, panel_state.markers_boundary):
+            for marker in (state.markers_fluid, state.markers_boundary):
                 if marker is not None:
                     marker.visible = False
-            # ── grid update ────────────────────────────────────────────────────
-            from ..grid import mapFrameToGrid, gridDisplayBounds  # noqa: PLC0415
-
-            gridState, gridQuantity, nxs, gridExtent = mapFrameToGrid(frame, rotated_q)
-
-            rgba_img, (ox, oy, dx, dy) = _grid_to_rgba_image(
-                gridState, gridQuantity, nxs, gridExtent, opts, cmap
-            )
-
-            if panel_state.image_grid is not None:
-                panel_state.image_grid.set_data(rgba_img)
-                panel_state.image_grid.visible = True
-                panel_state.image_grid.set_gl_state("translucent", depth_test=False)
-                _position_image(panel_state.image_grid, ox, oy, dx, dy)
+            _, _, shape, extent, (values, norm) = frame.grid_data()
+            image, transform = _grid_to_rgba_image(values, norm, shape, extent, cmap)
+            if state.image_grid is None:
+                state.image_grid = visuals.Image(image, parent=view.scene)
+                state.image_grid.set_gl_state("translucent", depth_test=False)
             else:
-                panel_state.image_grid = visuals.Image(rgba_img, parent=view.scene)
-                panel_state.image_grid.set_gl_state("translucent", depth_test=False)
-                _position_image(panel_state.image_grid, ox, oy, dx, dy)
-
+                state.image_grid.set_data(image)
+                state.image_grid.visible = True
+            _position_image(state.image_grid, *transform)
         else:
-            if panel_state.image_grid is not None:
-                panel_state.image_grid.visible = False
-            # One norm across fluid AND boundary -- see `math.getSharedBounds`.
-            fluidQs, boundaryQs, sharedNorm = frame.sharedBounds or _sharedMarkerBounds(
-                fluid, boundary, opts
+            if state.image_grid is not None:
+                state.image_grid.visible = False
+            fluid_values, boundary_values, norm = frame.scatter_bounds()
+            scaling, fluid_size, boundary_size = _marker_sizes(
+                opts, frame.fluid, frame.boundary, self._point_size
             )
-
-            # ── fluid markers update ───────────────────────────────────────────
-            if (
-                opts.fluidVisualization != VisualizeOptions.Hide
-                and fluid.positions.shape[0] > 0
+            for kind, particles, visibility, values, size in (
+                ("fluid", frame.fluid, opts.fluidVisualization, fluid_values, fluid_size),
+                (
+                    "boundary",
+                    frame.boundary,
+                    opts.boundaryVisualization,
+                    boundary_values,
+                    boundary_size,
+                ),
             ):
-                pts = _to_3d(fluid.positions)
-                if opts.fluidVisualization == VisualizeOptions.Passive:
-                    face_color = np.tile(
-                        np.array([0.5, 0.5, 0.5, 0.5], dtype=np.float32), (len(pts), 1)
-                    )
-                else:
-                    face_color = _scalars_to_rgba(fluidQs, sharedNorm, cmap)
-
-                if panel_state.markers_fluid is not None:
-                    panel_state.markers_fluid.visible = True
-                    panel_state.markers_fluid.scaling = marker_scaling
-                    panel_state.markers_fluid.set_data(
-                        pts,
-                        face_color=face_color,
-                        edge_color=face_color,
-                        size=fluid_size,
-                        edge_width=0,
-                    )
-                else:
-                    panel_state.markers_fluid = visuals.Markers(
-                        antialias=0, parent=view.scene
-                    )
-                    panel_state.markers_fluid.scaling = marker_scaling
-                    panel_state.markers_fluid.set_data(
-                        pts,
-                        face_color=face_color,
-                        edge_color=face_color,
-                        size=fluid_size,
-                        edge_width=0,
-                    )
-            elif panel_state.markers_fluid is not None:
-                panel_state.markers_fluid.visible = False
-
-            # ── boundary markers update ────────────────────────────────────────
-            if (
-                opts.boundaryVisualization != VisualizeOptions.Hide
-                and boundary.positions.shape[0] > 0
-            ):
-                pts = _to_3d(boundary.positions)
-                if opts.boundaryVisualization == VisualizeOptions.Passive:
-                    face_color = np.tile(
-                        np.array([0.5, 0.5, 0.5, 0.5], dtype=np.float32), (len(pts), 1)
-                    )
-                else:
-                    face_color = _scalars_to_rgba(boundaryQs, sharedNorm, cmap)
-
-                if panel_state.markers_boundary is not None:
-                    panel_state.markers_boundary.visible = True
-                    panel_state.markers_boundary.scaling = marker_scaling
-                    panel_state.markers_boundary.set_data(
-                        pts,
-                        face_color=face_color,
-                        edge_color=face_color,
-                        size=boundary_size,
-                        edge_width=0,
-                    )
-                else:
-                    panel_state.markers_boundary = visuals.Markers(
-                        antialias=0, parent=view.scene
-                    )
-                    panel_state.markers_boundary.scaling = marker_scaling
-                    panel_state.markers_boundary.set_data(
-                        pts,
-                        face_color=face_color,
-                        edge_color=face_color,
-                        size=boundary_size,
-                        edge_width=0,
-                    )
-            elif panel_state.markers_boundary is not None:
-                panel_state.markers_boundary.visible = False
-
-        panel_state.fluidParticles = fluid
-        panel_state.boundaryParticles = boundary
-        panel_state.ghostParticles = ghost
-        panel_state.assembledQuantity = assembled
-        panel_state.rotatedQuantities = rotated_q
-        panel_state.options = opts
-
-        # Update colorbar presence as well as range. All-passive/empty plots
-        # have no scalar norm, so they must not access unassigned limits.
-        new_range = None
-        if opts.gridVisualization is not None:
-            _, grid_norm = gridDisplayBounds(gridQuantity, gridExtent, opts)
-            new_range = (
-                (float(grid_norm.vmin), float(grid_norm.vmax))
-                if grid_norm is not None
-                else None
-            )
-        elif sharedNorm is not None:
-            new_range = (float(sharedNorm.vmin), float(sharedNorm.vmax))
-        cb = panel_state.colorbar
-        if not opts.showColorBar or new_range is None:
-            if cb is not None:
-                self._subgrids[panel_key].remove_widget(cb)
-                cb.parent = None
-                # Text visuals own GL font resources. Keep one widget per
-                # panel rather than allocating new atlases on every reveal.
-                panel_state.cached_colorbar = cb
-                panel_state.colorbar = None
-        else:
-            if cb is None:
-                cb = panel_state.cached_colorbar
-                if cb is None:
-                    cb = _make_colorbar(cmap, new_range)
-                panel_state.cached_colorbar = None
-                self._subgrids[panel_key].add_widget(cb, row=1, col=2)
-                panel_state.colorbar = cb
-            last = self.__dict__.setdefault("_colorbarLast", {}).setdefault(
-                panel_key, {}
-            )
-            signature = (id(cb), new_range, cmap)
-            if last.get("signature") != signature:
-                color_signature = (id(cb), cmap)
-                if last.get("color_signature") != color_signature:
-                    cb.cmap = _mpl_to_vispy_cmap(cmap)
-                    last["color_signature"] = color_signature
-                # Updating limits also binds the LUT: install a changed cmap
-                # first so its texture is visible in this frame, not the next.
-                cb.clim = tuple(f"{v:.6g}" for v in new_range)
-                _style_colorbar_tick_labels(cb)
-                last["signature"] = signature
-        changed = view_needs_refit(
-            old_domain, frame, getattr(panel_state, "displayAxes", None)
-        )
-        if changed:
-            _fit_camera_to_domain(view, view_domain(frame), margin=opts.domainEpsilon)
-        panel_state.displayAxes = tuple(frame.displayAxes or range(domain_.dim))
-        panel_state.domain = domain_
-        if opts.plotDomain:
-            pts = (
-                _domain_line_positions_2d(domain_)
-                if domain_.dim == 2
-                else _domain_line_positions_3d(domain_)
-            )
-            if panel_state.domain_lines is None:
-                panel_state.domain_lines = visuals.Line(
-                    pts,
-                    color="blue",
-                    connect="strip" if domain_.dim == 2 else "segments",
-                    parent=view.scene,
+                name = f"markers_{kind}"
+                marker = getattr(state, name)
+                if visibility == VisualizeOptions.Hide or not len(particles.positions):
+                    if marker is not None:
+                        marker.visible = False
+                    continue
+                if marker is None:
+                    marker = visuals.Markers(antialias=0, parent=view.scene)
+                    setattr(state, name, marker)
+                points = _to_3d(particles.positions)
+                color = (
+                    (0.5, 0.5, 0.5, 0.5)
+                    if visibility == VisualizeOptions.Passive
+                    else _scalars_to_rgba(values, norm, cmap)
                 )
-            else:
-                panel_state.domain_lines.visible = True
-                panel_state.domain_lines.set_data(pts)
-            panel_state.domain_lines.order = 20
-            panel_state.domain_lines.set_gl_state(
-                "translucent", depth_test=domain_.dim == 3
+                marker.visible = True
+                marker.scaling = scaling
+                marker.set_data(
+                    points, face_color=color, edge_color=color, size=size, edge_width=0
+                )
+
+        if initial or view_needs_refit(state.domain, frame, state.displayAxes):
+            _fit_camera_to_domain(view, view_domain(frame), margin=opts.domainEpsilon)
+        self._update_colorbar(key, state, norm if opts.showColorBar else None, cmap)
+        if opts.plotDomain:
+            planar = domain.dim == 2
+            points = (
+                _domain_line_positions_2d(domain)
+                if planar
+                else _domain_line_positions_3d(domain)
             )
-        elif panel_state.domain_lines is not None:
-            panel_state.domain_lines.visible = False
-        title = panel_state.title_visual
+            connect = "strip" if planar else "segments"
+            if state.domain_lines is None:
+                state.domain_lines = visuals.Line(
+                    points, color="blue", connect=connect, parent=view.scene
+                )
+                state.domain_lines.order = 20
+            else:
+                state.domain_lines.visible = True
+                state.domain_lines.set_data(points, connect=connect)
+            state.domain_lines.set_gl_state("translucent", depth_test=not planar)
+        elif state.domain_lines is not None:
+            state.domain_lines.visible = False
+        title = state.title_visual
         title.text = opts.plotTitle or ""
         title.height_min = title.height_max = 26 if opts.plotTitle else 0
-        self._update_streamlines(panel_state, frame)
+        self._update_streamlines(state, frame)
 
-        # Trigger a canvas redraw so the updated data is displayed
-        self._canvas.update()
+        state.domain = domain
+        state.options = opts
+        state.displayAxes = axes
+        state.fluidParticles = frame.fluid
+        state.boundaryParticles = frame.boundary
+        state.ghostParticles = frame.ghost
+        state.assembledQuantity = frame.assembled
+        state.rotatedQuantities = frame.particles.quantities
+        if initial:
+            state.cameraGroup = group
+            self._states[key] = state
+            self._link_compatible_cameras()
+        return state
 
-        return panel_state
+    def _update_colorbar(self, key, state, norm, cmap):
+        cb = state.colorbar
+        if norm is None:
+            if cb is not None:
+                self._subgrids[key].remove_widget(cb)
+                cb.parent = None
+                # Reuse the widget and its GL font resources after a toggle.
+                state.cached_colorbar = cb
+                state.colorbar = None
+            return
+
+        limits = float(norm.vmin), float(norm.vmax)
+        if cb is None:
+            cb = state.cached_colorbar
+            if cb is None:
+                cb = _make_colorbar(cmap, limits)
+                state.colorbar_cmap, state.colorbar_limits = cmap, limits
+            self._subgrids[key].add_widget(cb, row=1, col=2)
+            state.colorbar = cb
+            state.cached_colorbar = None
+        cmap_changed = state.colorbar_cmap != cmap
+        if cmap_changed:
+            cb.cmap = _mpl_to_vispy_cmap(cmap)
+            state.colorbar_cmap = cmap
+        if cmap_changed or state.colorbar_limits != limits:
+            # Updating limits also binds the LUT, so install a changed cmap first.
+            old_width = cb.width_min
+            cb.clim = tuple(f"{value:.6g}" for value in limits)
+            _style_colorbar_tick_labels(cb)
+            if cb.width_min != old_width:
+                # Vispy relays widget limit changes to Grid but keeps the
+                # previous solver constraints until the grid is invalidated.
+                grid = self._subgrids[key]
+                grid._need_solver_recreate = True
+                grid._update_child_widgets()
+            state.colorbar_limits = limits
 
     # -------------------------------------------------------------------------
     # Export
@@ -1625,11 +1335,10 @@ class VispyBackend(AbstractBackend):
             if state.stream_visual is not None:
                 state.stream_visual.visible = False
             return
-        from ..grid import mapFrameToGrid
         from ..streamLines import streamlineSegments
         from vispy.scene.visuals import Line
 
-        gs, gq, n, extent = mapFrameToGrid(frame, frame.streamlineQuantity)
+        gs, gq, n, extent = frame.streamline_grid()
         edges = streamlineSegments(gs, gq, n, extent).reshape(-1, 2)
         pts = np.column_stack((edges, np.zeros(len(edges), dtype=np.float32)))
         if state.stream_visual is None:

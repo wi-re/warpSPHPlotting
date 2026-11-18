@@ -14,6 +14,10 @@ pip install -e '.[notebooks]'          # Matplotlib widgets
 pip install -e '.[dev,plot-all]'        # tests and all rendering backends
 ```
 
+Use `pip install .` for a regular installation from the checkout. The
+[verification notes](reports/VERIFICATION.md#maintenance-sweep-2026-11-18)
+include a clean wheel install and the headless test commands.
+
 `warpSPHCore`, PyTorch, Warp, NumPy, and Matplotlib are shared dependencies.
 Matplotlib supplies normalization and colormaps for every backend. Initialize
 Warp (`import warp as wp; wp.init()`) before requesting SPH operations or grids.
@@ -23,16 +27,19 @@ require seaborn; standard Matplotlib maps work without it.
 ## Start with a runnable example
 
 ```bash
-python examples/quickstart.py --backend matplotlib
-python examples/quickstart.py --backend pyvista
+MPLBACKEND=Agg python examples/quickstart.py --backend matplotlib
+PYVISTA_OFF_SCREEN=true VTK_DEFAULT_OPENGL_WINDOW=vtkEGLRenderWindow \
+  python examples/quickstart.py --backend pyvista
 EGL_PLATFORM=surfaceless python examples/quickstart.py --backend vispy
 ```
 
 The self-contained example creates a periodic Taylor–Green analytical field,
 compares particles with an interpolated grid and streamlines, updates its
-amplitude, and writes PNGs and physical VTK arrays under `output/quickstart/`.
-`demo.ipynb` runs the same example from a fresh kernel. This analytical example
-is separate from the actual frontend simulations described below.
+amplitude, and writes PNGs and physical VTK arrays under
+`../warpSPHDevelopment/plotting/output/quickstart/` by default. Pass `--output`
+to choose a run directory. The PyVista and Vispy commands use headless EGL and
+require a working EGL driver. `demo.ipynb` runs the analytical example from a
+fresh kernel.
 
 For hands-on interaction, install `pip install -e '.[plot-all]' jupyterlab jupyter-server-proxy`
 and launch `jupyter lab interactive.ipynb` from this
@@ -66,8 +73,18 @@ For multiple panels, use a mosaic such as `"AB"` or `"AA;BC"`, and dictionaries
 keyed by the panel labels. A tensor updates all panels; a dictionary updates its
 specified panels; `key="A"` targets one panel. Domain and particle-state changes
 refresh every panel, including panels whose quantities were not replaced.
-Per-panel option overrides use `newOptions={"A": {"markerSize": 4}}`.
+Per-panel option overrides use `newOptions={"A": {"markerSize": 4}}`. During a
+partial quantity update, option overrides can also target other panels.
+Use `plot.updatePlot(["A", "B"], markerSize=4)` to apply the same options to
+multiple panels without supplying new quantities.
 Unknown keys/options fail explicitly. Input particle state is never modified.
+
+If a renderer update or its redraw raises, `PlotState` rebuilds the figure from
+the last successful data and restores its camera before re-raising the error.
+After recovery, use the current `plot.fig`, `plot.axes`, and `plot.plotStates`
+handles. Reattach any artists or callbacks added directly to the old figure.
+If the renderer also fails to rebuild the figure, the error asks you to create
+a new plot.
 
 The default `backend="auto"` uses Matplotlib for small 2D plots. Native 3D
 views, or at least 50,000 visible scatter particles summed across panels,
@@ -107,6 +124,8 @@ available for existing Matplotlib figures. They use the shared preprocessing
 and normalization rules. A vector quantity needs a component or norm mapping;
 column scalars `(N, 1)` are accepted. Per-kind tuple entries may be compact or
 full-length arrays; `None` denotes zero-valued samples for that kind.
+`scatter_util.computeMarkerSize()` is deprecated. Use `PlottingOptions` to
+select automatic spacing or an explicit marker size.
 
 ## Rendering capabilities
 

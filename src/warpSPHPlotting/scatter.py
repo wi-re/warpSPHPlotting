@@ -3,6 +3,7 @@
 import numpy as np
 from matplotlib.markers import MarkerStyle
 from .enumTypes import VisualizeOptions
+from .colorMaps import _cmap_name
 from .math import getBounds
 from matplotlib.collections import PathCollection
 from matplotlib.transforms import IdentityTransform
@@ -133,7 +134,7 @@ def updateScatterVisualize(
         sc.set_edgecolor("gray")
     else:
         sc.set_edgecolor("face")
-        sc.set_cmap(options.colorMap.value + ("_r" if options.flipColorMap else ""))
+        sc.set_cmap(_cmap_name(options))
         sc.set_norm(norm)
         sc.set_array(qs)
     if cb is not None and not attach:

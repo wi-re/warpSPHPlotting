@@ -10,9 +10,10 @@ from warpSPHCore import (
     OperationProperties,
     OperationDirection,
 )
-from ..enumTypes import Mapping, StreamLineLocation, VisualizeOptions
+from ..enumTypes import StreamLineLocation, VisualizeOptions
 from .._sizing import validate_marker_options
-from ..math import buildRotationMatrix, mapQuantity
+from ..math import buildRotationMatrix, getSharedBounds, mapQuantity
+from ..grid import gridDisplayBounds, mapFrameToGrid
 from ..state import PlottingParticleState, assembleQuantity, filterState, rotateState
 
 
@@ -32,6 +33,44 @@ class PreparedFrame:
     sharedBounds: object = None
     gridCache: dict = field(default_factory=dict)
     resetView: bool = False
+    _grid_data: tuple | None = field(default=None, init=False, repr=False)
+    _streamline_grid: tuple | None = field(default=None, init=False, repr=False)
+
+    def scatter_bounds(self):
+        """Resolve one norm for the populations colored by the quantity."""
+        if self.sharedBounds is None:
+            self.sharedBounds = getSharedBounds(
+                self.fluid.quantities
+                if self.options.fluidVisualization == VisualizeOptions.Visualize
+                else None,
+                self.boundary.quantities
+                if self.options.boundaryVisualization == VisualizeOptions.Visualize
+                else None,
+                self.options,
+            )
+        return self.sharedBounds
+
+    def grid_data(self):
+        """Reuse the grid and its display bounds after validation."""
+        if self._grid_data is None:
+            state, values, shape, extent = mapFrameToGrid(self, self.particles.quantities)
+            bounds = gridDisplayBounds(values, extent, self.options)
+            self._grid_data = state, values, shape, extent, bounds
+        return self._grid_data
+
+    def streamline_grid(self):
+        if self._streamline_grid is None:
+            self._streamline_grid = mapFrameToGrid(self, self.streamlineQuantity)
+        return self._streamline_grid
+
+    def validate_data(self):
+        grid = self.options.gridVisualization
+        if grid is None:
+            self.scatter_bounds()
+        else:
+            self.grid_data()
+            if grid.streamLines:
+                self.streamline_grid()
 
 
 def view_needs_refit(previous_domain, frame, previous_axes=None):
@@ -230,16 +269,3 @@ def prepare_frame(particleState, domain, quantity, options, _spacingCache=None):
     for kind in ("fluid", "boundary", "ghost"):
         getattr(frame, kind)._spacingCache = spacing_cache.setdefault(kind, {})
     return frame
-
-
-def prepare_particle_states(particleState, domain, quantity, options):
-    frame = prepare_frame(particleState, domain, quantity, options)
-    return (
-        frame.domain,
-        frame.options,
-        frame.assembled,
-        frame.particles.quantities,
-        frame.fluid,
-        frame.boundary,
-        frame.ghost,
-    )

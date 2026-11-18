@@ -9,7 +9,7 @@ import numpy as np
 import torch
 import warp as wp
 
-from verify_notebook_camera import load_frame
+from _recordings import load_frame
 from warpSPHPlotting import Mapping, PlottingOptions, VisualizeOptions, visualize
 
 

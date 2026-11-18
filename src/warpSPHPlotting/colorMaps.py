@@ -1,5 +1,9 @@
 from enum import Enum
 
+
+def _cmap_name(options):
+    return options.colorMap.value + ("_r" if options.flipColorMap else "")
+
 uniformColorMaps = ["viridis", "plasma", "inferno", "magma", "cividis"]
 
 

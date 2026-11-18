@@ -6,7 +6,7 @@ from warpSPHPlotting import *
 from warpSPHPlotting.backends._mosaic import parse_mosaic
 
 
-@pytest.mark.parametrize("mosaic", ["AA;BC", "A.;BC", "AB\nCD"])
+@pytest.mark.parametrize("mosaic", ["AA;BC", "A.;BC", "A ;BC", "AB\nCD"])
 def test_mosaic(mosaic):
     shape, axes, spans = parse_mosaic(mosaic)
     assert shape == (2, 2) and len(axes) >= 3
@@ -16,6 +16,69 @@ def test_mosaic(mosaic):
 def test_bad_mosaic(mosaic):
     with pytest.raises(ValueError):
         parse_mosaic(mosaic)
+
+
+@pytest.mark.parametrize("backend", ["matplotlib", "pyvista", "vispy"])
+def test_renderer_failure_restores_panels_and_camera(backend, particles, domain, monkeypatch):
+    if backend != "matplotlib":
+        pytest.importorskip(backend)
+    q = torch.arange(16.0)
+    plot = visualize(
+        particles, domain, q, PlottingOptions(plotTitle="Original"),
+        mosaic="AB", backend=backend, sharex=False, sharey=False,
+        backendOptions={"jupyter_backend": "image", "app_backend": "egl"}
+        if backend == "vispy" else None,
+    )
+    try:
+        if backend == "matplotlib":
+            plot.axes["A"].set_xlim(0.2, 0.6)
+
+            def get_view():
+                return plot.axes["A"].get_xlim()
+        elif backend == "pyvista":
+            camera = plot.fig.renderers[0].camera
+            camera.zoom(1.5)
+
+            def get_view():
+                return plot.fig.renderers[0].camera.parallel_scale
+        else:
+            plot.plotStates["A"].view.camera.zoom(0.6)
+
+            def get_view():
+                rect = plot.plotStates["A"].view.camera.rect
+                return rect.left, rect.bottom, rect.width, rect.height
+
+        view = get_view()
+        figure = plot.fig
+        renderer = plot._backend_instance
+        update = renderer.update_panel
+        error = RuntimeError("second panel update failed")
+
+        def fail_once(key, *args, **kwargs):
+            updated = update(key, *args, **kwargs)
+            if key == "B" and kwargs["_preparedFrame"].options.plotTitle == "Pending":
+                raise error
+            return updated
+
+        monkeypatch.setattr(renderer, "update_panel", fail_once)
+        domain.max *= 2
+        with pytest.raises(RuntimeError, match="second panel update failed") as caught:
+            plot.updateQuantities(q + 10, newDomain=domain, plotTitle="Pending", redraw=False)
+        assert caught.value is error
+        assert plot.fig is not figure
+        assert get_view() == pytest.approx(view)
+        torch.testing.assert_close(plot.quantities, q)
+        torch.testing.assert_close(plot.domain.max, torch.ones(2))
+        for panel in plot.plotStates.values():
+            torch.testing.assert_close(panel.fluidParticles.quantities, q)
+            torch.testing.assert_close(panel.domain.max, torch.ones(2))
+            assert panel.options.plotTitle == "Original"
+
+        plot.updateQuantities(q + 20, redraw=False)
+        for panel in plot.plotStates.values():
+            torch.testing.assert_close(panel.fluidParticles.quantities, q + 20)
+    finally:
+        plot.close()
 
 
 def test_pyvista_colors_lifecycle(particles, domain, tmp_path):
@@ -204,7 +267,6 @@ def test_vispy_limit_updates_preserve_colorbar_gpu_resources(
         backendOptions={"jupyter_backend": "image", "app_backend": "egl"},
     )
     try:
-        s.updateQuantities(torch.linspace(2, 4, 16), redraw=False)
         bar = s.plotStates["A"].colorbar
         cmap, texture = bar.cmap, bar.cmap.texture_lut()
         for i in range(5):
@@ -607,6 +669,7 @@ def test_colorbar_resize_layout(backend, particles, domain, tmp_path):
             assert tuple(s.fig.central_widget.size) == (760, 360)
             for panel in s.plotStates.values():
                 widget = panel.colorbar
+                assert widget.width == pytest.approx(widget.width_min)
                 strip = widget._colorbar
                 transform = widget.node_transform(s.fig.scene)
                 bar_left = transform.map(

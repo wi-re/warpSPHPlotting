@@ -1,4 +1,4 @@
-"""Check camera retention with actual Sod and Marrone frontend recordings."""
+"""Check cameras and grid colors against recorded Sod and Marrone frames."""
 
 import argparse
 import json
@@ -8,9 +8,12 @@ from _artifacts import evidence_dir
 import numpy as np
 import torch
 import warp as wp
+from matplotlib import colormaps
 
-from verify_notebook_camera import load_frame
+from _recordings import load_frame
 from warpSPHPlotting import GridVisualization, Mapping, PlottingOptions, visualize
+from warpSPHPlotting.backends._render_util import prepare_frame
+from warpSPHPlotting.grid import gridDisplayBounds, mapFrameToGrid
 
 
 def camera(plot):
@@ -40,11 +43,35 @@ def zoom(plot):
         plot.fig.camera.zoom(1.5)
 
 
+def check_grid_colors(plot, values, extent, shape):
+    panel = plot.plotStates["A"]
+    samples, norm = gridDisplayBounds(values, extent, panel.options)
+    display = np.ma.filled(norm(samples.reshape(shape).T), np.nan)
+    cmap = colormaps[panel.options.colorMap.value]
+    if plot.backend == "matplotlib":
+        mesh, bar, _ = panel.gridResult
+        rendered = np.ma.filled(mesh.get_array(), np.nan).reshape(display.shape)
+        np.testing.assert_allclose(rendered, samples.filled(np.nan).reshape(shape).T)
+        np.testing.assert_allclose(mesh.get_facecolors(), cmap(display).reshape(-1, 4))
+        limits = bar.vmin, bar.vmax
+    elif plot.backend == "pyvista":
+        mesh = panel.mesh_grid
+        np.testing.assert_allclose(mesh["quantity"], values.reshape(shape).T.flatten())
+        np.testing.assert_allclose(mesh["display_quantity"], display.ravel())
+        limits = panel.norm.vmin, panel.norm.vmax
+    else:
+        np.testing.assert_allclose(panel.image_grid._data, cmap(display), atol=1e-7)
+        limits = tuple(float(value) for value in panel.colorbar.clim)
+    np.testing.assert_allclose(limits, (norm.vmin, norm.vmax), rtol=5e-6)
+    return list(limits)
+
+
 def verify(args):
     wp.init()
     torch.set_num_threads(2)
     args.output.mkdir(parents=True, exist_ok=True)
     records = []
+    reference = {}
     for backend in ("matplotlib", "pyvista", "vispy"):
         extra = (
             {"jupyter_backend": "image", "app_backend": "egl"}
@@ -53,17 +80,18 @@ def verify(args):
         )
         for case, frames in (("sod", (0, 11, 40)), ("marrone31", (0, 25, 50))):
             p, domain, v = load_frame(args.root, case, 0)
+            options = PlottingOptions(
+                mapping=Mapping.L2,
+                plotTitle="Speed",
+                gridVisualization=GridVisualization(
+                    resolution=96, streamLines=case == "marrone31"
+                ),
+            )
             plot = visualize(
                 p,
                 domain,
                 v,
-                PlottingOptions(
-                    mapping=Mapping.L2,
-                    plotTitle="Speed",
-                    gridVisualization=GridVisualization(
-                        resolution=96, streamLines=case == "marrone31"
-                    ),
-                ),
+                options,
                 backend=backend,
                 backendOptions=extra,
                 figsize=(9, 5),
@@ -77,6 +105,12 @@ def verify(args):
                     # Sod recordings animate a stress-test display viewport.
                     # Match the notebook's fixed initial viewport by default.
                     source = domain if case == "sod" else actual
+                    if (case, frame) not in reference:
+                        prepared = prepare_frame(p, source, v, options)
+                        _, values, shape, extent = mapFrameToGrid(
+                            prepared, prepared.particles.quantities
+                        )
+                        reference[case, frame] = values, extent, shape
                     plot.updateQuantities(
                         v,
                         newParticleState=p,
@@ -87,6 +121,7 @@ def verify(args):
                     np.testing.assert_array_equal(camera(plot), moved)
                     image = f"{backend}-{case}-{frame:04d}-retained.png"
                     plot.export(str(args.output / image))
+                    limits = check_grid_colors(plot, *reference[case, frame])
                     records.append(
                         dict(
                             backend=backend,
@@ -94,6 +129,7 @@ def verify(args):
                             frame=frame,
                             retained=True,
                             camera=moved.tolist(),
+                            color_limits=limits,
                             image=image,
                         )
                     )
@@ -118,7 +154,7 @@ def verify(args):
             finally:
                 plot.close()
     (args.output / "verification.json").write_text(json.dumps(records, indent=2) + "\n")
-    print("18 retained-camera frame checks and 12 requested refits passed")
+    print("18 retained-camera and grid color checks and 12 requested refits passed")
 
 
 if __name__ == "__main__":

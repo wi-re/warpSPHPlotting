@@ -132,9 +132,6 @@ class AbstractBackend(ABC):
 
     def validate_frame(self, frame):
         """Validate common capabilities before changing any renderer objects."""
-        from ..enumTypes import VisualizeOptions
-        from ..math import getSharedBounds
-
         if frame.options.gridVisualization and not self.supports_grid:
             raise ValueError(f"{type(self).__name__} does not support grids.")
         if (
@@ -155,24 +152,18 @@ class AbstractBackend(ABC):
             raise ValueError(
                 "Vispy grid rendering requires a 2D domain; use PyVista for 3D grids."
             )
-        opts = frame.options
-        frame.sharedBounds = getSharedBounds(
-            (
-                frame.fluid.quantities
-                if opts.fluidVisualization == VisualizeOptions.Visualize
-                else None
-            ),
-            (
-                frame.boundary.quantities
-                if opts.boundaryVisualization == VisualizeOptions.Visualize
-                else None
-            ),
-            opts,
-        )
+        frame.validate_data()
 
     def close(self):
         """Release the backend's rendering resources."""
         raise NotImplementedError
+
+    def _capture_views(self):
+        """Snapshot camera settings for recovery after a failed update."""
+        return None
+
+    def _restore_views(self, views):
+        """Restore settings to the current panels, including after a rebuild."""
 
     # ------------------------------------------------------------------
     # Capability flags

@@ -1,10 +1,17 @@
 from dataclasses import dataclass
-from enum import Enum, auto
+from typing import List, Optional, Union
+
+from warpSPHCore import (
+    GradientScheme,
+    KernelFunctions,
+    LaplacianScheme,
+    OperationProperties,
+    SupportScheme,
+    WarpOperation,
+)
+
 from .colorMaps import ColorMap
 from .enumTypes import VisualizeOptions, PlotScaling, Mapping, StreamLineLocation
-from warpSPHCore import *
-import torch
-from typing import List, Optional, Union
 
 
 @dataclass

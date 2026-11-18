@@ -192,6 +192,9 @@ def test_mixed_3d_slice_cameras_and_round_trip(backend, tmp_path):
                     )
                 else:
                     assert bool(a.view.camera._linked_cameras) == (grid is None)
+                    assert b.domain_lines.connect == (
+                        "segments" if grid is None else "strip"
+                    )
     finally:
         s.close()
 

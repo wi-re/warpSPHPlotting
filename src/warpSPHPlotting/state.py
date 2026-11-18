@@ -1,8 +1,8 @@
 from dataclasses import dataclass, field
-from typing import Dict, Optional, Tuple, Union
+from typing import Optional, Tuple, Union
 import matplotlib.pyplot as plt
 import torch
-from warpSPHCore import *
+from warpSPHCore import DomainDescription, ParticleState, ParticleType
 from .options import PlottingOptions
 from matplotlib.collections import PathCollection
 from matplotlib.colorbar import Colorbar
@@ -142,6 +142,19 @@ def snapshotParticleState(state):
         value = getattr(state, name, None)
         if isinstance(value, torch.Tensor):
             setattr(result, name, value.detach().clone())
+    return result
+
+
+def snapshotDomain(domain):
+    """Keep the source domain, including rotation, for subsequent frames."""
+    from copy import copy
+
+    result = copy(domain)
+    for name in ("min", "max", "periodic", "angles"):
+        value = getattr(domain, name, None)
+        if value is not None:
+            value = value.detach().clone() if isinstance(value, torch.Tensor) else copy(value)
+            setattr(result, name, value)
     return result
 
 

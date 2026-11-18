@@ -307,3 +307,167 @@ Subsequent host checks accessed the native display and CUDA outside the sandbox,
 verified native updates and short CUDA frontend runs, and fixed a GLX/EGL
 handoff failure. Trame startup and dependency installation were also checked.
 See the grid coverage follow-up for exact scope and remaining browser checks.
+
+## Maintenance sweep 2026-11-18
+
+Vispy now creates and updates panels through the same render path. Fluid and
+boundary markers share one lifecycle, and the grid image and colorbar use the
+same normalization result. The three backends share scatter normalization.
+`PlotState.updatePlot()` and `PlotState.updateQuantities()` both prepare and
+validate their panels before changing any renderer objects. This also keeps
+`PlotState.options` in sync after option-only updates.
+
+The root renderer prototypes (`pyvista2.py`, `pyvistatest.py`, `testvispy.py`)
+and the two experimental notebooks (`test_grid.ipynb`, `wrapper.ipynb`) used
+the old development workflow. They and the old `demo_util.py` helper remain in
+the history at `05caeb3`. The maintained quickstart and interactive notebooks
+have no stored outputs or execution counts. The old `computeMarkerSize()`
+helper emits a deprecation warning and retains its behavior for direct callers.
+
+Three regression checks failed against `05caeb3` and passed after the sweep.
+A failed multi-panel option update had already changed the first panel. Vispy
+kept the previous domain outline's connectivity when switching between a slice
+and 3D. Its first limits update also replaced the colorbar LUT unnecessarily.
+
+### Test and install results
+
+| Environment | Result | Skips |
+| --- | --- | --- |
+| Fresh base wheel on Python 3.12.13 | 75 passed | 32 PyVista, 25 Vispy, 1 ipywidgets |
+| Rendering extras with offscreen EGL on Python 3.13.14 | 131 passed | 2 Vispy notebook tests needing a GLFW display |
+| Renderer interoperability on a virtual X display | 4 passed | None |
+
+The base wheel resolved published warpSPHCore 0.6.0, PyTorch 2.15.0+cpu,
+Warp 1.19.0, NumPy 2.5.5, Matplotlib 3.11.2 and pytest 9.2.0. The rendering
+environment used the local warpSPHCore 0.6.1 checkout, PyTorch 2.13.0,
+Warp 1.17.0, NumPy 2.5.2, Matplotlib 3.11.1 and pytest 9.1.1, with
+PyVista 0.49.2, VTK 9.7.2, Vispy 0.16.2, trame-pyvista 0.3.6,
+trame-vtk 2.11.17, jupyter-rfb 1.0.2 and GLFW 2.10.2. The rendering tests
+and quickstarts exercised real PNG export on each backend.
+
+The wheel filename, installed metadata and imported `__version__` agree on
+0.6.1. Both imports resolved to `warpSPHPlotting/__init__.py` under the
+respective virtual environment's `site-packages`. The clean base environment
+had neither PyVista nor Vispy installed and passed `pip check`.
+
+From the repository root, build into scratch space and install the wheel into
+a new environment. Use your selected Python for `build` and environment
+creation. The base check used Python 3.12 with CPU PyTorch.
+
+```bash
+repo="$PWD"
+run="$(mktemp -d "${TMPDIR:-/tmp}/warpsph-plotting-wheel.XXXXXXXX")"
+mkdir -p "$run/source"
+tar --exclude='__pycache__' -cf - README.md LICENSE pyproject.toml src/warpSPHPlotting \
+  | tar -xf - -C "$run/source"
+python -m build --wheel --outdir "$run/wheels" "$run/source"
+python -m venv "$run/base"
+"$run/base/bin/python" -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+"$run/base/bin/python" -m pip install "$run"/wheels/*.whl pytest
+"$run/base/bin/python" -m pip check
+"$run/base/bin/python" -c 'from importlib.metadata import version; import warpSPHPlotting as p; print(version("warpSPHPlotting"), p.__version__, p.__file__)'
+MPLBACKEND=Agg "$run/base/bin/python" -m pytest -q -rs tests
+MPLBACKEND=Agg "$run/base/bin/python" "$repo/examples/quickstart.py" --backend matplotlib \
+  --output "$run/matplotlib"
+```
+
+With `plot-all` and the EGL runtime installed, repeat the suite and export
+checks. The virtual-display run used `glfw` and `xvfb-run` for the two
+interactive Vispy tests.
+
+```bash
+export MPLBACKEND=Agg EGL_PLATFORM=surfaceless PYVISTA_OFF_SCREEN=true
+export VTK_DEFAULT_OPENGL_WINDOW=vtkEGLRenderWindow
+env -u DISPLAY -u WAYLAND_DISPLAY python -m pytest -q -rs tests
+env -u DISPLAY -u WAYLAND_DISPLAY xvfb-run -a \
+  -s '-screen 0 1280x800x24 -nolisten tcp' python -m pytest -q -rs tests/test_renderer_interop.py
+python examples/quickstart.py --backend pyvista --output "$run/pyvista"
+python examples/quickstart.py --backend vispy --output "$run/vispy"
+```
+
+### Recorded frontend replay
+
+The viewport check passed 18 camera-retention and grid-color comparisons and
+12 explicit or data-following refits across Matplotlib, PyVista and Vispy.
+It compares the prepared grid's field and color limits against the renderer's
+physical data or RGBA values. All 24 viewport PNGs matched decoded pixels
+from a separate replay against `05caeb3` on the same runtime. Vispy's 864 × 480
+Sod exports clip the last characters of some colorbar labels on both runs.
+
+The sizing check visited all 51 archived Marrone frames on each renderer.
+The final-to-initial default diameter ratios were 0.999840 for fluid and
+0.999778 for boundary particles. The neighbor-limited fluid ratio was 0.273646.
+Returning to each endpoint reproduced the original size exactly.
+
+The runs reused the sibling archive's Sod and Marrone snapshots. The
+regeneration command was checked with `--dry-run`. See the
+[archive instructions](README.md#reproduce) for fresh output directories.
+The local run stored replays, verification JSON, builds and logs under
+`/tmp/warpsph-plotting-sweep-20261118.oLOMyD` outside the checkout.
+
+## Follow-up hardening 2026-11-18
+
+- **Update validation.** A bad grid resolution in the second panel used to
+  update the first panel's data and remove the second panel's scatter artists
+  before raising. Grid interpolation, color limits and streamline inputs now
+  prepare before any panel changes, and renderers use those prepared results.
+  The regression checks both the artists and the stored quantities. Explicit
+  per-panel option overrides now apply during partial quantity updates, and
+  unknown panel names raise an error.
+- **Figure lifecycle.** A failed Matplotlib subplot layout or initial draw
+  used to leave its figure open. Creation now closes the backend on failure.
+  Matplotlib and the other renderers also use the same rules for blanks in
+  string mosaics.
+- **Background writes.** At queue capacity an earlier write failure could
+  escape through the next submission. Concurrent drains could also return
+  while an earlier drain's writes were pending. The queue now retains pending
+  writes until they finish, preserves submission order for the same path,
+  and reports write failures through `waitForExports()`.
+- **Vispy colorbar.** Width limits changed when an endpoint grew, but Vispy
+  continued to use the previous layout constraints. The fix invalidates those
+  constraints when the width changes. In the Sod frame 40 export, the lower
+  tick now reads `0.00129249` in full. The regression checks the allocated
+  width after updating values and resizing a two-panel figure.
+- **Release packaging.** The publish script builds into a new artifact
+  directory for each invocation. A smoke test built a real wheel and source
+  distribution, intercepted both Twine calls with a local stub, and verified
+  that existing files under `build/` and `dist/` were preserved.
+
+The base run passed 82 tests with the same 58 dependency skips. The headless
+rendering run passed 138 tests with the same two GLFW display skips. The
+virtual X display run passed all four interoperability tests, including both
+GLFW cases. The follow-up used the Python and renderer environments recorded
+above with the checkout's source on `PYTHONPATH`.
+
+The Sod and Marrone replay passed all 18 camera and color checks and 12
+refits. The 16 Matplotlib and PyVista viewport PNG exports matched the
+previous sweep pixel for pixel. The Marrone sizing check passed again over
+all 51 frames for all three backends.
+
+Replays, test logs and packaging evidence are under
+`/tmp/warpsph-plotting-hardening-20261118.QDiwh1`. The same commands and
+[archive instructions](README.md#reproduce) reproduce the checks with fresh
+output paths.
+
+An injected error in the second renderer call left the first panel updated
+while `PlotState.quantities` still held the previous data. The preflight now
+catches grid errors before mutation, and initial figure creation has cleanup.
+The subsequent recovery change resolves that gap.
+
+## Renderer update recovery 2026-11-18
+
+If applying or drawing an update fails, the existing `PlotState` reconstructs
+its figure from the last successful quantities, particle state, domain and
+panel options. Recovery restores the camera and re-raises the original
+exception. The replacement has new figure, axes and panel handles. Artists
+and callbacks attached directly to the previous figure need to be reattached.
+If recovery also fails, the plot releases its figure and raises an explicit
+error with the cause.
+
+The regression injects an error after the second panel has already changed,
+then checks the previous data, domain, panel options and camera on Matplotlib,
+PyVista and Vispy. Additional tests cover a redraw failure and failed figure
+recreation. The Sod and Marrone viewport check passed all 18 camera and grid
+color comparisons and 12 refits. All 24 exports matched the prior maintenance
+pass pixel for pixel. Test logs and new exports are under
+`/tmp/warpsph-plotting-recovery-20261118.rektMm`.

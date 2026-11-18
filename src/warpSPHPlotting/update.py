@@ -1,17 +1,16 @@
 """Matplotlib updates, using the same preparation as every other backend."""
 
 import copy
-from .state import VisualizationState
 from .enumTypes import VisualizeOptions
 from .domain import processDomain
-from .math import getSharedBounds
 from .scatter import updateScatterVisualize, removeResult
-from .grid import mapFrameToGrid, updateGridVisualize
+from .grid import updateGridVisualize
 from .streamLines import updateStreamLinePlot, removeStreamLines
 from .backends._render_util import prepare_frame, view_needs_refit, view_domain
 
 
 def _renderFrame(state, frame, initial=False):
+    frame.validate_data()
     options = frame.options
     old_domain = state.domain
     changed = initial or view_needs_refit(
@@ -41,11 +40,7 @@ def _renderFrame(state, frame, initial=False):
             options.boundaryVisualization == VisualizeOptions.Visualize
             and len(frame.boundary.positions) > 0
         )
-        fq, bq, norm = frame.sharedBounds or getSharedBounds(
-            frame.fluid.quantities if fv else None,
-            frame.boundary.quantities if bv else None,
-            options,
-        )
+        fq, bq, norm = frame.scatter_bounds()
         state.fluidScatterResult = updateScatterVisualize(
             state.fluidScatterResult,
             fig,
@@ -74,12 +69,12 @@ def _renderFrame(state, frame, initial=False):
         removeResult(state.fluidScatterResult)
         removeResult(state.boundaryScatterResult)
         state.fluidScatterResult = state.boundaryScatterResult = None
-        gs, gq, n, ext = mapFrameToGrid(frame, frame.particles.quantities)
+        gs, gq, n, ext, bounds = frame.grid_data()
         state.gridResult = updateGridVisualize(
-            state.gridResult, fig, ax, gs, gq, n, ext, options
+            state.gridResult, fig, ax, gs, gq, n, ext, options, _bounds=bounds
         )
         if options.gridVisualization.streamLines:
-            vs, vq, vn, ve = mapFrameToGrid(frame, frame.streamlineQuantity)
+            vs, vq, vn, ve = frame.streamline_grid()
             state.streamLines = updateStreamLinePlot(
                 state.streamLines, fig, ax, vs, vq, vn, ve, options
             )
@@ -111,22 +106,24 @@ def updatePlot(
     resetView=False,
     **kwargs,
 ):
-    requested = copy.deepcopy(options if options is not None else plotState.options)
-    for key, value in kwargs.items():
-        if not hasattr(requested, key):
-            raise TypeError(f"Unknown plotting option: {key}")
-        setattr(requested, key, value)
     original_domain = (
         domain
         if domain is not None
         else getattr(plotState, "_sourceDomain", plotState.domain)
     )
-    frame = _preparedFrame or prepare_frame(
-        particles,
-        original_domain,
-        plotState.assembledQuantity if quantity is None else quantity,
-        requested,
-    )
+    frame = _preparedFrame
+    if frame is None:
+        requested = copy.copy(options if options is not None else plotState.options)
+        for key, value in kwargs.items():
+            if not hasattr(requested, key):
+                raise TypeError(f"Unknown plotting option: {key}")
+            setattr(requested, key, value)
+        frame = prepare_frame(
+            particles,
+            original_domain,
+            plotState.assembledQuantity if quantity is None else quantity,
+            requested,
+        )
     frame.resetView |= resetView
     result = _renderFrame(plotState, frame)
     result._sourceDomain = original_domain
