@@ -1,6 +1,6 @@
 import copy
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from threading import Event
 import numpy as np
 import pytest
