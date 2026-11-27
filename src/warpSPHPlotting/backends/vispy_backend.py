@@ -552,11 +552,6 @@ def _style_colorbar_tick_labels(widget: Any) -> None:
         tick.font_size = 9
         tick.anchors = ("left", "center")
         tick.pos = (x + half_width + 5, ty)
-    # Include the longest number in the widget's allocation, rather than
-    # rotating numbers to squeeze them into a fixed narrow column.
-    width = max(80, 34 + 7 * max(len(str(v)) for v in cb.clim))
-    if widget.width_min != width:
-        widget.width_min = widget.width_max = width
 
 
 def _make_colorbar(cmap, limits):
@@ -570,13 +565,18 @@ def _make_colorbar(cmap, limits):
             self._colorbar.size = (max(14, height * 0.8), 14)
             _style_colorbar_tick_labels(self)
 
-    return UprightColorBarWidget(
+    widget = UprightColorBarWidget(
         cmap=_mpl_to_vispy_cmap(cmap),
         orientation="right",
         label="",
         label_color="black",
         clim=tuple(f"{v:.6g}" for v in limits),
     )
+    # A signed six-significant-digit label can use 13 characters, including
+    # a three-digit exponent. Reserve its width once so changing limits
+    # cannot resize the panel or its equal-aspect viewport.
+    widget.width_min = widget.width_max = 34 + 7 * 13
+    return widget
 
 
 def _in_ipykernel() -> bool:
@@ -1088,15 +1088,8 @@ class VispyBackend(AbstractBackend):
             state.colorbar_cmap = cmap
         if cmap_changed or state.colorbar_limits != limits:
             # Updating limits also binds the LUT, so install a changed cmap first.
-            old_width = cb.width_min
             cb.clim = tuple(f"{value:.6g}" for value in limits)
             _style_colorbar_tick_labels(cb)
-            if cb.width_min != old_width:
-                # Vispy relays widget limit changes to Grid but keeps the
-                # previous solver constraints until the grid is invalidated.
-                grid = self._subgrids[key]
-                grid._need_solver_recreate = True
-                grid._update_child_widgets()
             state.colorbar_limits = limits
 
     # -------------------------------------------------------------------------

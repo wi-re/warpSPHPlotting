@@ -254,6 +254,40 @@ def test_vispy_colorbar_toggle_reuses_font_resources(particles, domain, tmp_path
         s.close()
 
 
+def test_vispy_changing_colorbar_labels_preserves_panel_layout(
+    particles, domain, tmp_path
+):
+    pytest.importorskip("vispy")
+    plot = visualize(
+        particles,
+        domain,
+        torch.linspace(0.0182, 2.5, 16),
+        PlottingOptions(),
+        mosaic="AB",
+        backend="vispy",
+        backendOptions={"jupyter_backend": "image", "app_backend": "egl"},
+    )
+    try:
+        plot.export(str(tmp_path / "short_labels.png"))
+
+        def bounds():
+            return [
+                panel.view.node_transform(plot.fig.scene).map(
+                    [(0, 0), tuple(panel.view.size)]
+                ) for panel in plot.plotStates.values()
+            ]
+
+        before = bounds()
+        bars = [panel.colorbar for panel in plot.plotStates.values()]
+        labels = [bar.clim for bar in bars]
+        plot.updateQuantities(torch.linspace(0.000274436, 2.58423, 16), redraw=False)
+        plot.export(str(tmp_path / "long_labels.png"))
+        assert all(bar.clim != previous for bar, previous in zip(bars, labels))
+        np.testing.assert_allclose(bounds(), before, rtol=0, atol=0.01)
+    finally:
+        plot.close()
+
+
 def test_vispy_limit_updates_preserve_colorbar_gpu_resources(
     particles, domain, tmp_path
 ):
