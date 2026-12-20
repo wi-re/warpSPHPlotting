@@ -6,9 +6,10 @@ SPH-derived quantities, regular grids, streamlines, updates, and export.
 
 ## Release 0.8.0
 
-This release requires warpSPHCore 0.8.0 or later. It consolidates backend
-updates and restores the last successful data and camera after failed updates.
-VisPy panels keep their size when colorbar label widths change.
+The current source requires warpSPHCore 0.8.1 or later for Python 3.10 and
+3.11 compatibility. Plotting 0.8.0 consolidates backend updates and restores
+the last successful data and camera after failed updates. VisPy panels keep
+their size when colorbar label widths change.
 
 ## Install
 
