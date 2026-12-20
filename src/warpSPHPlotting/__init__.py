@@ -1,4 +1,4 @@
-__version__ = "0.6.1"
+__version__ = "0.8.0"
 
 from .visualize import visualizeParticlesNew, visualize
 from .backends.asyncExport import waitForExports
